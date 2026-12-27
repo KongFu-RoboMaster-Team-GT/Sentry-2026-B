@@ -2,10 +2,20 @@
 #define CONTROL_CONFIG_H
 #include "board_config.h"
 
-/* Measured with gun aligned to chassis front. Encoder ID/position order:
- * LF=1, LR=2, RR=3, RF=4. Positive relative angle is CCW viewed from above. */
-#define CHASSIS_YAW_ZERO_ECD 3156u
+/* LOWER, 2026-12-24: aligned 0x0094, ~90 deg CCW 0x0883 (+2031 counts).
+ * Positive relative angle is CCW viewed from above. */
+#define CHASSIS_YAW_ZERO_ECD 148u
 #define CHASSIS_YAW_ECD_SIGN 1.0f
+/* 单板（BOARD_SINGLE）历史工程的云台编码器零点。双板下板使用上面的实测零点，
+ * 单板沿用旧值以保证旧工程行为不变。 */
+#define CHASSIS_YAW_ZERO_ECD_SINGLE 6128u
+
+/* 遥控通道原始值（VTM/DBUS 11bit）的公共标定，云台与底盘共用同一套中位/量程。
+ * CNT 版本用于整数通道差，浮点版本用于比例换算。 */
+#define RC_CH_CENTER     1024.0f
+#define RC_CH_CENTER_CNT 1024
+#define RC_CH_DEADBAND   20
+#define RC_CH_RANGE      660.0f
 
 /* Receiver decoding is unchanged. Measured forward push: ch1 increases
  * (1028 -> 1807); ch0 stays within its original neutral deadband. */
@@ -22,12 +32,25 @@
 #define CHASSIS_STOP_MOTOR_RPS 1.0f
 /* Bound zero-reference braking; stay released until a new motion request. */
 #define CHASSIS_BRAKE_TIMEOUT_MS 300u
+/* 速度环输出（rad/s）→ 电调电流指令：16384 对应 20A，故 16384/20 = 819.2。 */
+#define CHASSIS_MOTOR_CMD_PER_RPS 819.2f
+/* M3508 绕组相电阻近似值，用于下板功率估计的铜损项 R·I²。
+ * 堵转（ω≈0）时反电动势项为 0，该项保证功率估计仍有下界（4×10A≈80W）。 */
+#define CHASSIS_MOTOR_RESISTANCE_OHM 0.2f
+/* 键盘（Km）模式单轴最大平移速度，m/s。 */
+#define CHASSIS_KM_MAX_SPEED_MPS 1.5f
+/* 电机反馈转速 rpm → rad/s。沿用历史字面值 0.1047f（2π/60 的截断），
+ * 不改动是为了保持现有反馈标定不变。 */
+#define MOTOR_RPM_TO_RAD_PER_S 0.1047f
+/* 弧度 → 度。同样沿用历史字面值，避免引入标定差异。 */
+#define CONTROL_RAD_TO_DEG 57.2958f
 
 #define CHASSIS_LINEAR_ACCEL_MPS2 1.5f
+/* LOWER: per-axis slew on manual stick release, before wheel mixing. */
+#define CHASSIS_RC_STOP_DECEL_MPS2 3.0f
 #define CHASSIS_ANGULAR_ACCEL_RPS2 8.0f
-/* Same original spin speed/direction: rad/s, one chassis turn per second.
- * Original RC ch7/key.pause is the enable; translation remains gun-relative. */
-#define CHASSIS_SPIN_OMEGA_RPS 6.28318530718f
+/* SwB 顺时针自转一圈/秒。俯视逆时针为正，全向轮各自转项为 -wz*D。 */
+#define CHASSIS_SPIN_OMEGA_RPS (-6.28318530718f)
 
 /* Synchronous observer reported OPPOSITE with -1: restore angle/rate agreement.
  * This changes velocity feedback only, not the physical motor output sign. */

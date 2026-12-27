@@ -26,6 +26,14 @@
 #define RC_FRAME_LENGTH_SBUS 25u
 #define RC_FRAME_LENGTH_SBUS_MIN 24u
 #define RC_FRAME_LENGTH_DBUS 18u
+/* SBUS frame layout: byte0=0x0F start, byte1..22=16 channels (11bit),
+ * byte23=flags, byte24=0x00 end. When the transmitter is powered off the
+ * receiver keeps streaming frames with the last channel values, so the
+ * 100ms "no frame" timeout never fires. Both bits below must be treated as
+ * "operator absent". */
+#define RC_SBUS_FLAGS_INDEX 23u
+#define RC_SBUS_FLAG_FRAME_LOST 0x04u
+#define RC_SBUS_FLAG_FAILSAFE   0x08u
 /* 兼容旧代码：默认仍按 25 字节 SBUS 命名 */
 #define RC_FRAME_LENGTH RC_FRAME_LENGTH_SBUS
 

@@ -18,6 +18,11 @@ volatile uint16_t rc_last_rx_len = 0;
 volatile uint32_t rc_sbus_ok_count = 0;
 volatile uint32_t rc_dbus_ok_count = 0;
 volatile uint32_t rc_bad_len_count = 0;
+/* 遥控失联诊断：发射机断电后接收机仍持续发帧（保持最后通道值），
+ * 唯一的"操作手不在场"信号是 SBUS flags 字节的 failsafe / frame-lost 位。 */
+volatile uint32_t rc_failsafe_count = 0;
+volatile uint8_t  rc_failsafe_active = 0;
+volatile uint8_t  rc_last_sbus_flags = 0;
 
 extern UART_HandleTypeDef huart3;
 extern DMA_HandleTypeDef hdma_usart3_rx;
@@ -173,9 +178,59 @@ static void dbus_to_rc(volatile const uint8_t *dbus_buf, RC_ctrl_t *rc_ctrl)
 		rc_ctrl->rc.ch[9] = (((sbus_buf[13] >> 3 | sbus_buf[14] << 5) & 0x07FF) - Rocker_Mid) / Rocker_Delt_Range; // 四拨杆
 }
 
-void RC_USART3_IRQHandler(void)
+/* 遥控失联的安全态：摇杆归中 + 锁急停。
+ * 关键点是**不调用 board_note_input()**：
+ *   1) board_motion_enabled() 靠 input_tick 的 100ms 超时独立失效；
+ *   2) 即使接收机还在发帧、超时永不触发，摇杆也已被强制归中，
+ *      且 sw_estop=1 会让底盘禁能、云台停机。
+ * 发射机重新开机后，下一帧正常数据会把 sw_estop 按 ch9 重新写回。 */
+static void rc_apply_failsafe(void)
 {
-    if (__HAL_UART_GET_FLAG(&huart3, UART_FLAG_IDLE) != RESET)
+    /* 自主模式（CMD09）下遥控失联不算故障：不归中、不锁急停，
+     * 否则「不开遥控器 = 车完全不动」的老坑会原样复现。
+     * PC 速度链路仍有 200ms 指令超时 + CMD04 急停兜底。
+     *
+     * 2026-12-05 修正（F4 钳制，未编译、未刷板）：
+     * 原来这里直接 return，等于「授权态掉线时什么都不做」，摇杆通道就停在
+     * 最后一次收到的值上。twist_bridge 静默 >200ms 后，board_link.c 的 0x320
+     * 不再注入 PC 速度，而是把 key.ch0/ch1 原值直通下板 -> 车按旧摇杆值跑。
+     * 授权态真正要保留的只有「不锁急停」（sw_estop 不动），摇杆本身必须回中：
+     * 掉线时没有任何摇杆数据可用，中性是唯一诚实的输入。
+     * 回中口径与非授权分支完全一致（1024 = RC_CH_VALUE_OFFSET = RC_CH_CENTER_CNT）。
+     * ch2/ch3 一并回中不影响云台：gimbal_task.c 的 rc_control 已用
+     * board_rc_input_valid() 把关，掉线时本来就按 0 处理。 */
+    if (board_autonomy_enabled())
+    {
+        key.ch0 = (uint16_t)RC_CH_VALUE_OFFSET;
+        key.ch1 = (uint16_t)RC_CH_VALUE_OFFSET;
+        key.ch2 = (uint16_t)RC_CH_VALUE_OFFSET;
+        key.ch3 = (uint16_t)RC_CH_VALUE_OFFSET;
+        return;
+    }
+    for (uint8_t i = 0; i < 10; i++)
+    {
+        rc_ctrl.rc.ch[i] = 0;
+    }
+    key.ch0 = (uint16_t)RC_CH_VALUE_OFFSET;
+    key.ch1 = (uint16_t)RC_CH_VALUE_OFFSET;
+    key.ch2 = (uint16_t)RC_CH_VALUE_OFFSET;
+    key.ch3 = (uint16_t)RC_CH_VALUE_OFFSET;
+    key.sw = 0u;
+    key.pause = 0u;
+    key.sw_patrol = 0u;
+    key.sw_spin = 0u;
+    key.sw_friction = 0u;
+    key.sw_estop = 1u;
+    key.sw_ch8 = 0u;
+    key.rc6 = 0;
+    key.rc7 = 0;
+    key.rc8 = 0;
+    key.rc9 = 0;
+    key.btn_l = 0u;
+}
+
+void RC_USART3_IRQHandler(void)
+{    if (__HAL_UART_GET_FLAG(&huart3, UART_FLAG_IDLE) != RESET)
     {
         uint16_t this_time_rx_len;
         uint8_t current_buf_index = rc_rx_buf_index;
@@ -190,6 +245,20 @@ void RC_USART3_IRQHandler(void)
 
         if((this_time_rx_len >= RC_FRAME_LENGTH_SBUS_MIN) && (this_time_rx_len <= RC_FRAME_LENGTH_SBUS))
         {
+            const uint8_t sbus_flags = sbus_rx_buf[current_buf_index][RC_SBUS_FLAGS_INDEX];
+            rc_last_sbus_flags = sbus_flags;
+            if ((sbus_flags & (RC_SBUS_FLAG_FRAME_LOST | RC_SBUS_FLAG_FAILSAFE)) != 0u)
+            {
+                /* 发射机断电：接收机仍在按最后的值发帧，
+                 * 长度/CRC 全部合法，只有 flags 能识别。 */
+                rc_failsafe_count++;
+                rc_failsafe_active = 1u;
+                rc_apply_failsafe();
+                rc_rx_buf_index ^= 1u;
+                rc_start_dma_on_buffer(rc_rx_buf_index);
+                return;
+            }
+            rc_failsafe_active = 0u;
             rc_sbus_ok_count++;
             sbus_to_rc(sbus_rx_buf[current_buf_index], &rc_ctrl);
             /* 同步遥控器数据到全局key结构体 */
@@ -201,6 +270,28 @@ void RC_USART3_IRQHandler(void)
             key.sw = mode_sw_to_key_mode(get_mode_sw_channel_value(&rc_ctrl));
             /* 用ch7拨杆映射到pause */
             key.pause = (rc_ctrl.rc.ch[7] > 0) ? 1u : 0u;
+            /* 实测通道（2026-11-21 逐位扫描确认）：
+             *   SwA -> ch[6]   巡逻
+             *   SwB -> ch[7]   小陀螺
+             *   SwC -> ch[8]   摩擦轮
+             *   SwD -> ch[9]   急停
+             */
+            /* 原始值实测为 -1/0/+1（通道已归一化）：
+             *   ch6 两档 ±1  -> SwA 巡逻
+             *   ch7 三档 -1/0/+1 -> SwB 小陀螺
+             *   ch8 三档 -1/0/+1 -> SwC 摩擦轮
+             *   ch9 正负两态 -> SwD 急停（**正 = 急停**；旧注释写成"负=急停"是反的）
+             */
+            /* 四个开关统一：通道 > 0（拨到「上」）触发对应功能；SwD 上拨 = 急停 */
+            key.sw_patrol   = (rc_ctrl.rc.ch[6] > 0) ? 1u : 0u;    /* SwA 上=巡逻 */
+            key.sw_spin     = (rc_ctrl.rc.ch[7] > 0) ? 1u : 0u;    /* SwB 上=小陀螺 */
+            key.sw_friction = (rc_ctrl.rc.ch[8] > 0) ? 1u : 0u;    /* SwC 上=发射机构（摩擦轮+拨弹） */
+            key.sw_estop    = (rc_ctrl.rc.ch[9] > 0) ? 1u : 0u;    /* SwD 上=急停 */
+            key.sw_ch8      = (rc_ctrl.rc.ch[8] > 0) ? 1u : 0u;
+            key.rc6 = rc_ctrl.rc.ch[6];
+            key.rc7 = rc_ctrl.rc.ch[7];
+            key.rc8 = rc_ctrl.rc.ch[8];
+            key.rc9 = rc_ctrl.rc.ch[9];
             /* ch9（四拨杆）：上拨<0=关，下拨>0=开，映射到btn_l供底盘跟随使用 */
             key.btn_l = (rc_ctrl.rc.ch[9] > 0) ? 1u : 0u;
 #if BOARD_ROLE == BOARD_UPPER
@@ -220,6 +311,28 @@ void RC_USART3_IRQHandler(void)
             key.sw = mode_sw_to_key_mode(get_mode_sw_channel_value(&rc_ctrl));
             /* 用ch7拨杆映射到pause */
             key.pause = (rc_ctrl.rc.ch[7] > 0) ? 1u : 0u;
+            /* 实测通道（2026-11-21 逐位扫描确认）：
+             *   SwA -> ch[6]   巡逻
+             *   SwB -> ch[7]   小陀螺
+             *   SwC -> ch[8]   摩擦轮
+             *   SwD -> ch[9]   急停
+             */
+            /* 原始值实测为 -1/0/+1（通道已归一化）：
+             *   ch6 两档 ±1  -> SwA 巡逻
+             *   ch7 三档 -1/0/+1 -> SwB 小陀螺
+             *   ch8 三档 -1/0/+1 -> SwC 摩擦轮
+             *   ch9 正负两态 -> SwD 急停（**正 = 急停**；旧注释写成"负=急停"是反的）
+             */
+            /* 四个开关统一：通道 > 0（拨到「上」）触发对应功能；SwD 上拨 = 急停 */
+            key.sw_patrol   = (rc_ctrl.rc.ch[6] > 0) ? 1u : 0u;    /* SwA 上=巡逻 */
+            key.sw_spin     = (rc_ctrl.rc.ch[7] > 0) ? 1u : 0u;    /* SwB 上=小陀螺 */
+            key.sw_friction = (rc_ctrl.rc.ch[8] > 0) ? 1u : 0u;    /* SwC 上=发射机构（摩擦轮+拨弹） */
+            key.sw_estop    = (rc_ctrl.rc.ch[9] > 0) ? 1u : 0u;    /* SwD 上=急停 */
+            key.sw_ch8      = (rc_ctrl.rc.ch[8] > 0) ? 1u : 0u;
+            key.rc6 = rc_ctrl.rc.ch[6];
+            key.rc7 = rc_ctrl.rc.ch[7];
+            key.rc8 = rc_ctrl.rc.ch[8];
+            key.rc9 = rc_ctrl.rc.ch[9];
             /* ch9（四拨杆）：上拨<0=关，下拨>0=开，映射到btn_l供底盘跟随使用 */
             key.btn_l = (rc_ctrl.rc.ch[9] > 0) ? 1u : 0u;
 #if BOARD_ROLE == BOARD_UPPER

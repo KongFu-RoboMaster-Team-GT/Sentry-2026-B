@@ -13,6 +13,10 @@
 
 #define UART_BUFFER_SIZE 256
 
+/* 裁判掉线检测：超过该时长未收到任何 CRC 校验通过的有效包即判离线。
+ * 消费者（LOWER 功率限制、UPPER 热量融合）在 DISABLE 后自动退回各自默认值。 */
+#define REFEREE_OFFLINE_TIMEOUT_MS 1000u
+
 /* ============================ 1. 枚举定义 ============================ */
 
 enum Enum_Referee_Status {
@@ -342,6 +346,10 @@ typedef __packed struct {
     enum Enum_Referee_Status Referee_Status;
     enum Enum_Referee_Data_Status Referee_Trust_Status;
 
+    /* 最近一次收到有效包（CRC16 通过并分发）的 HAL_GetTick 时刻，
+     * 供 Referee_Timeout_Update 做掉线检测；tick 回绕由减法顺序保证。 */
+    uint32_t Last_Rx_Tick;
+
     /* 各种缓存数据结构 */
     struct Struct_Referee_Rx_Data_Game_Status Game_Status;
     struct Struct_Referee_Rx_Data_Game_Result Game_Result;
@@ -376,29 +384,16 @@ typedef __packed struct {
 
 void Referee_Init(Referee_System_t *ref, UART_HandleTypeDef *huart, uint8_t frame_header);
 void Referee_Unpack(Referee_System_t *ref, uint8_t *Rx_Data, uint16_t Length);
-void Referee_Register_Task(Referee_System_t *ref, osThreadId task_handle);
-uint16_t Referee_Get_RxEvent_Size(void);
+/* 周期性掉线检测：由周期任务（LOWER 底盘任务 / UPPER 热量预测入口）调用，
+ * ENABLE 状态下超过 REFEREE_OFFLINE_TIMEOUT_MS 无有效包则置回 DISABLE。 */
+void Referee_Timeout_Update(Referee_System_t *ref);
 
 extern Referee_System_t referee;
-// void Referee_TIM_1000ms_Alive_PeriodElapsedCallback(Referee_System_t *ref);
 
-/* UI 构建与修改接口 */
-// void Referee_Set_UI_Change_Flag_Clear(Referee_System_t *ref);
-// struct Struct_Referee_Data_Interaction_Graphic_Config *Referee_Set_UI_Clear(Referee_System_t *ref, uint8_t Layer_Num, uint8_t Graphic_Num);
-// struct Struct_Referee_Data_Interaction_Graphic_Config *Referee_Set_UI_Line(Referee_System_t *ref, uint8_t Layer_Num, uint8_t Graphic_Num, uint32_t Color, uint32_t Line_Width, uint32_t Start_X, uint32_t Start_Y, uint32_t End_X, uint32_t End_Y);
-// struct Struct_Referee_Data_Interaction_Graphic_Config *Referee_Set_UI_Rectangle(Referee_System_t *ref, uint8_t Layer_Num, uint8_t Graphic_Num, uint32_t Color, uint32_t Line_Width, uint32_t Start_X, uint32_t Start_Y, uint32_t End_X, uint32_t End_Y);
-// struct Struct_Referee_Data_Interaction_Graphic_Config *Referee_Set_UI_Circle(Referee_System_t *ref, uint8_t Layer_Num, uint8_t Graphic_Num, uint32_t Color, uint32_t Line_Width, uint32_t Center_X, uint32_t Center_Y, uint32_t Radius);
-// struct Struct_Referee_Data_Interaction_Graphic_Config *Referee_Set_UI_Oval(Referee_System_t *ref, uint8_t Layer_Num, uint8_t Graphic_Num, uint32_t Color, uint32_t Line_Width, uint32_t Center_X, uint32_t Center_Y, uint32_t Length_X, uint32_t Length_Y);
-// struct Struct_Referee_Data_Interaction_Graphic_Config *Referee_Set_UI_Arc(Referee_System_t *ref, uint8_t Layer_Num, uint8_t Graphic_Num, uint32_t Color, uint32_t Line_Width, uint32_t Center_X, uint32_t Center_Y, uint32_t Angle_Start, uint32_t Angle_End, uint32_t Length_X, uint32_t Length_Y);
-// struct Struct_Referee_Data_Interaction_Graphic_Config *Referee_Set_UI_Float(Referee_System_t *ref, uint8_t Layer_Num, uint8_t Graphic_Num, uint32_t Color, uint32_t Line_Width, uint32_t Start_X, uint32_t Start_Y, uint32_t Font_Width, float Float);
-// struct Struct_Referee_Data_Interaction_Graphic_Config *Referee_Set_UI_Integer(Referee_System_t *ref, uint8_t Layer_Num, uint8_t Graphic_Num, uint32_t Color, uint32_t Line_Width, uint32_t Start_X, uint32_t Start_Y, uint32_t Font_Width, int32_t Integer);
-// struct Struct_Referee_Data_Interaction_Graphic_Config *Referee_Set_UI_String(Referee_System_t *ref, uint8_t Layer_Num, uint8_t Graphic_Num, uint32_t Color, uint32_t Line_Width, uint32_t Start_X, uint32_t Start_Y, uint32_t Font_Width, uint32_t String_Length);
+/* 图传 UI（0x0301 交互数据）的构建/发送接口尚未实现：
+ * 相关骨架代码已移除，需要时请从 git 历史里取回。 */
 
-/* 串口发送图传接口 */
-// void Referee_UART_Send_Interaction_UI_Layer_Delete(Referee_System_t *ref, uint8_t Operation, uint8_t Layer);
-// void Referee_UART_Send_Interaction_UI_Graphic_1(Referee_System_t *ref, struct Struct_Referee_Data_Interaction_Graphic_Config *G1);
-// void Referee_UART_Send_Interaction_UI_Graphic_2(Referee_System_t *ref, struct Struct_Referee_Data_Interaction_Graphic_Config *G1, struct Struct_Referee_Data_Interaction_Graphic_Config *G2);
-// void Referee_UART_Send_Interaction_UI_Graphic_5(Referee_System_t *ref, struct Struct_Referee_Data_Interaction_Graphic_Config *G1, struct Struct_Referee_Data_Interaction_Graphic_Config *G2, struct Struct_Referee_Data_Interaction_Graphic_Config *G3, struct Struct_Referee_Data_Interaction_Graphic_Config *G4, struct Struct_Referee_Data_Interaction_Graphic_Config *G5);
-// void Referee_UART_Send_Interaction_UI_Graphic_7(Referee_System_t *ref, struct Struct_Referee_Data_Interaction_Graphic_Config *G1, struct Struct_Referee_Data_Interaction_Graphic_Config *G2, struct Struct_Referee_Data_Interaction_Graphic_Config *G3, struct Struct_Referee_Data_Interaction_Graphic_Config *G4, struct Struct_Referee_Data_Interaction_Graphic_Config *G5, struct Struct_Referee_Data_Interaction_Graphic_Config *G6, struct Struct_Referee_Data_Interaction_Graphic_Config *G7);
-// void Referee_UART_Send_Interaction_UI_Graphic_String(Referee_System_t *ref, struct Struct_Referee_Data_Interaction_Graphic_Config *GStr, const char *Content);
+/* 放在结构体定义之后：超时判定实现需要 Referee_System_t。 */
+#include "referee_timeout.h"
+
 #endif /* DVC_REFEREE_H */

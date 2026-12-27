@@ -1,7 +1,10 @@
 #include "board_link.h"
+#include "control_config.h"
 #include "drv_CAN_receive.h"
 #include "cmsis_os.h"
 #include <string.h>
+#include "motion.h"
+#include "control_task.h"
 
 volatile uint8_t board_armed;
 volatile uint32_t board_rx_count;
@@ -15,15 +18,46 @@ volatile board_lower_diag_t lower_diag;
 #endif
 
 static volatile uint32_t input_tick, chassis_tick, yaw_tick, status_tick, yaw_cache_tick;
+static volatile uint8_t autonomy_allow;
 static volatile uint8_t input_seen, chassis_seen, chassis_enable, yaw_seen, yaw_enable, status_seen, yaw_cache_seen;
 static int16_t yaw_command;
 static VTM_Data_t chassis_input;
+
+/* PC 速度指令（CMD05）。只在上板生效：把 vx/vy 反解成摇杆通道值，
+ * 混进 0x320 的 ch0/ch1 发给下板，下板无需改动。
+ * 超时（PC_COMMAND_TIMEOUT_MS）后自动回落到真实遥控数据。 */
+static volatile float pc_vx_mps;
+static volatile float pc_vy_mps;
+static volatile float pc_wz_rps;
+static volatile uint32_t pc_vel_tick;
+static volatile uint8_t pc_vel_seen;
+static volatile uint8_t pc_vel_active_latch;   /* 诊断：最近 2s 内发生过注入 */
+static volatile uint32_t pc_vel_active_tick;
+/* CMD 0x0B RC 避障守护（见 board_rc_guard_active）：上位机 20Hz 刷新。 */
+static volatile uint8_t rc_guard_block, rc_guard_seen;
+static volatile uint32_t rc_guard_tick;
 static volatile uint8_t chassis_reset_pending;
+#if BOARD_ROLE == BOARD_UPPER
+/* SwD 释放边沿检测（只在 0x320 底盘帧的发送处使用，见 board_link_poll）：
+ *   rc_estop_last       上一拍看到的 SwD 状态（1=急停位）
+ *   rc_estop_last_valid 上一拍「遥控是否在线」——也就是上一拍的状态可不可信。
+ *                       遥控离线期间 rc_estop 是陈旧值，绝不能当成人松手。
+ * 两个计数只给 Keil Watch 诊断用（statics 在 Watch 窗口按名字加），不进任何帧。 */
+static uint8_t rc_estop_last, rc_estop_last_valid;
+static volatile uint32_t rc_estop_release_count, rc_estop_release_blocked_count;
+#endif
 static uint8_t feedback_data[5][8], feedback_seen[5];
 static uint32_t feedback_tick[5];
 static uint8_t chassis_sequence_seen, last_chassis_sequence;
 static uint8_t yaw_sequence_seen, last_yaw_sequence;
 static uint8_t status_sequence_seen, last_status_sequence;
+#if BOARD_ROLE == BOARD_LOWER
+/* PC 角速度（0x322）。新鲜期内顶替小陀螺/跟随写入的 chassis_target_omega。 */
+static volatile float chassis_omega_input;
+static volatile uint32_t chassis_omega_tick;
+static volatile uint8_t chassis_omega_seen;
+static uint8_t omega_sequence_seen, last_omega_sequence;
+#endif
 #if BOARD_ROLE == BOARD_UPPER
 typedef struct {
     uint32_t tick;
@@ -103,6 +137,59 @@ static uint32_t lock_irq(void)
     uint32_t mask = __get_PRIMASK(); __disable_irq(); return mask;
 }
 static void unlock_irq(uint32_t mask) { __set_PRIMASK(mask); }
+
+void board_set_pc_velocity(float vx, float vy, float wz)
+{
+#if BOARD_ROLE == BOARD_UPPER
+    uint32_t mask = lock_irq();
+    pc_vx_mps = vx;
+    pc_vy_mps = vy;
+    pc_wz_rps = wz;
+    pc_vel_tick = HAL_GetTick();
+    pc_vel_seen = 1;
+    unlock_irq(mask);
+#else
+    (void)vx; (void)vy; (void)wz;
+#endif
+}
+
+uint8_t board_pc_omega_fresh(float *out)
+{
+#if BOARD_ROLE == BOARD_LOWER
+    /* 唯一的门控点：使能/急停/输入失效在这里一次性判掉，
+     * 调用方只问"有没有有效的 PC 角速度"，不再自己查 board_motion_enabled()。 */
+    if (!board_motion_enabled()) return 0u;
+    uint8_t ok;
+    uint32_t mask = lock_irq();
+    ok = (chassis_omega_seen &&
+          (uint32_t)(HAL_GetTick() - chassis_omega_tick) <= PC_COMMAND_TIMEOUT_MS) ? 1u : 0u;
+    if (ok && out) *out = chassis_omega_input;
+    unlock_irq(mask);
+    return ok;
+#else
+    (void)out;
+    return 0u;
+#endif
+}
+
+#if BOARD_ROLE == BOARD_UPPER
+/* chassis_rc_axis() 的反解：
+ * 下板算的是 sign * (|delta|-DEAD)/(FULL-DEAD) * MAX_SPEED，
+ * 这里给定期望速度，反推应填的通道原始值（中心 1024）。 */
+static uint16_t pc_channel_for_speed(float speed)
+{
+    const float max_speed = CHASSIS_RC_MAX_SPEED_MPS;
+    float mag = speed < 0.0f ? -speed : speed;
+    float delta;
+    if (mag > max_speed) mag = max_speed;
+    delta = 0.0f;
+    if (mag > 0.0f) {
+        delta = CHASSIS_RC_CENTER_DEADBAND +
+            mag / max_speed * (CHASSIS_RC_FULL_SCALE - CHASSIS_RC_CENTER_DEADBAND);
+    }
+    return (uint16_t)(1024.0f + (speed < 0.0f ? -delta : delta));
+}
+#endif
 static uint8_t fresh(uint32_t tick, uint32_t limit)
 {
     return (uint32_t)(HAL_GetTick() - tick) <= limit;
@@ -227,12 +314,87 @@ void board_note_input(void)
     /* Original receiver/VTM has already updated key. Do not reinterpret it. */
     input_tick = HAL_GetTick(); input_seen = 1; board_armed = 1;
 }
+void board_set_autonomy(uint8_t on)
+{
+    autonomy_allow = on ? 1u : 0u;
+}
+uint8_t board_autonomy_enabled(void)
+{
+    return autonomy_allow;
+}
+uint8_t board_pc_vel_seen(void)
+{
+    return pc_vel_seen && (uint32_t)(HAL_GetTick() - pc_vel_tick) <= PC_COMMAND_TIMEOUT_MS;
+}
+void board_set_rc_guard(uint8_t block)
+{
+    rc_guard_block = (block != 0u) ? 1u : 0u;
+    rc_guard_seen = 1u;
+    rc_guard_tick = HAL_GetTick();
+}
+uint8_t board_rc_guard_active(void)
+{
+    return (rc_guard_seen != 0u && rc_guard_block != 0u &&
+            (uint32_t)(HAL_GetTick() - rc_guard_tick) <= PC_RC_GUARD_TIMEOUT_MS) ? 1u : 0u;
+}
+uint8_t board_pc_vel_active(void)
+{
+    /* 按时间窗判断，与上方的注释（"最近 2s 内发生过注入"）一致：
+     * latch 只会由 0 变 1、从不清零，单看 latch 会让 CMD06 data[15] bit3
+     * 第一次注入后永久为 1。 */
+    return (pc_vel_active_latch &&
+            (uint32_t)(HAL_GetTick() - pc_vel_active_tick) <= 2000u) ? 1u : 0u;
+}
+uint8_t board_chassis_link_ok(void)
+{
+#if BOARD_ROLE == BOARD_UPPER
+    /* "下板在线"的唯一证据是 0x32F 状态帧 → status_seen/status_tick。
+     * 原来错用 chassis_seen/chassis_tick：这两个只在 LOWER 侧收到 0x320
+     * 时才置位，在 UPPER 上恒为 0，导致 CMD06 data[15] bit5 永远报 0，
+     * 被误判成"板间 CAN 未通"（2026-11-28 实测：CAN 全程正常）。 */
+    return board_lower_online();
+#else
+    return 1u;
+#endif
+}
 uint8_t board_motion_enabled(void)
 {
 #if BOARD_ROLE == BOARD_UPPER
+    /* 遥控器摇杆有机械零偏、调不到中点，实测无法作为使能前提；
+     * CMD09 授权后改用「PC 在线 + 未急停」即可执行 PC 速度。
+     * 但**急停优先于授权**：只要遥控在线且 SwD 拨到急停，使能一律为 0。
+     * 遥控离线时 rc_estop 是陈旧值，不能据此锁死（否则"不开遥控车不动"复现）。 */
+    if (pc_stop_active()) return 0;
+    if (board_rc_estop_active()) return 0;
+    if (autonomy_allow) return 1u;
     return input_seen && fresh(input_tick, BOARD_RC_TIMEOUT_MS);
 #else
     return chassis_seen && chassis_enable && fresh(chassis_tick, BOARD_LINK_TIMEOUT_MS);
+#endif
+}
+/* SwD 急停是否"当前有效"：必须同时满足「遥控在线」+「开关在急停位」。
+ * 供 board_motion_enabled() 与 CMD06 data[15] bit4 共用，避免两处口径漂移。 */
+/* 遥控输入是否可用：SBUS 收到过帧且未超时。
+ * 上电到接上遥控器之间各通道是 0，而中位是 1024 —— 直接用会被当成"摇杆打死"
+ * （2026-12-03 实测：上电后云台朝一个方向一直转，接遥控器才停）。
+ * 云台/底盘所有读 key.ch* 的控制环都要先过这道门。 */
+uint8_t board_rc_input_valid(void)
+{
+#if BOARD_ROLE == BOARD_UPPER
+    return (input_seen && fresh(input_tick, BOARD_RC_TIMEOUT_MS)) ? 1u : 0u;
+#else
+    return (chassis_seen && fresh(chassis_tick, BOARD_LINK_TIMEOUT_MS)) ? 1u : 0u;
+#endif
+}
+
+uint8_t board_rc_estop_active(void)
+{
+#if BOARD_ROLE == BOARD_UPPER
+    const uint8_t rc_online = (input_seen && fresh(input_tick, BOARD_RC_TIMEOUT_MS)) ? 1u : 0u;
+    return (uint8_t)((rc_online != 0u && rc_estop != 0u) ? 1u : 0u);
+#else
+    /* LOWER 侧的 SwD 走 0x320 的 enabled 位，没有独立的 ch9 通路。 */
+    return 0u;
 #endif
 }
 uint8_t board_yaw_enabled(void)
@@ -327,7 +489,6 @@ uint8_t board_link_receive(uint32_t id, const uint8_t data[8])
         { board_diag.chassis_reject_reason = BOARD_CHASSIS_BAD_CHECKSUM; return 1; }
         if ((uint16_t)get16(data) > 2047u || (uint16_t)get16(data + 2) > 2047u)
         { board_diag.chassis_reject_reason = BOARD_CHASSIS_BAD_CHANNEL; return 1; }
-        if (!(flags & 0x0800u)) chassis_enable = 0;
         if (chassis_sequence_seen && fresh(chassis_tick, BOARD_LINK_TIMEOUT_MS) &&
             !advanced(data[6], last_chassis_sequence))
         { board_diag.chassis_reject_reason = BOARD_CHASSIS_OLD_SEQUENCE; return 1; }
@@ -336,12 +497,11 @@ uint8_t board_link_receive(uint32_t id, const uint8_t data[8])
         chassis_input.sw = flags & 3u;
         chassis_input.pause = (flags >> 2) & 1u;
         chassis_input.btn_l = (flags >> 3) & 1u;
-        chassis_input.key_w = (flags >> 4) & 1u;
-        chassis_input.key_s = (flags >> 5) & 1u;
-        chassis_input.key_a = (flags >> 6) & 1u;
-        chassis_input.key_d = (flags >> 7) & 1u;
-        chassis_input.key_shift = (flags >> 8) & 1u;
-        chassis_input.key_f = (flags >> 9) & 1u;
+        /* bit4（原 W 键）改作 PC 速度标记：上板只在把 PC 速度注入 ch0/ch1
+         * 时置 1。bit5（原 S 键）是 PC 速度坐标系：1=云台系、0=车体系。
+         * bit6~9 仍为保留位忽略。 */
+        chassis_input.pc_vel = (flags >> 4) & 1u;
+        chassis_input.pc_vel_gimbal = (flags >> 5) & 1u;
         if (flags & 0x0400u) chassis_reset_pending = 1;
         chassis_enable = (flags >> 11) & 1u;
         if (chassis_seen)
@@ -354,6 +514,20 @@ uint8_t board_link_receive(uint32_t id, const uint8_t data[8])
         board_diag.chassis_reject_reason = BOARD_CHASSIS_ACCEPTED;
         board_armed = board_motion_enabled(); ++board_chassis_rx_count; ++board_rx_count;
         return 1;
+    }
+    if (id == BOARD_CHASSIS_OMEGA_ID)
+    {
+        /* PC 角速度（CMD05 的 wz）。int16、单位 0.001 rad/s，±32 rad/s 量程。
+         * 与 0x321 同格式：data[2] 使能、data[3] 序号、魔数 + 校验。 */
+        if (data[2] > 1u || data[4] != BOARD_PROTOCOL_VERSION ||
+            data[5] != 0x5Cu || data[6] != 0x3Au || data[7] != checksum(data)) return 1;
+        if (omega_sequence_seen && fresh(chassis_omega_tick, BOARD_LINK_TIMEOUT_MS) &&
+            !advanced(data[3], last_omega_sequence)) return 1;
+        chassis_omega_input = (float)(int16_t)get16(data) * 0.001f;
+        if (!data[2]) chassis_omega_seen = 0;
+        else { chassis_omega_tick = HAL_GetTick(); chassis_omega_seen = 1; }
+        last_omega_sequence = data[3]; omega_sequence_seen = 1;
+        ++board_rx_count; return 1;
     }
     if (id == BOARD_YAW_COMMAND_ID)
     {
@@ -413,7 +587,8 @@ void board_link_poll(void)
         unlock_irq(mask);
     }
     static uint8_t yaw_started, input_started, yaw_seq, input_seq;
-    static uint32_t yaw_tx_tick, input_tx_tick;
+    static uint8_t omega_started, omega_seq;
+    static uint32_t yaw_tx_tick, input_tx_tick, omega_tx_tick;
     /* A due chassis snapshot takes the last mailbox before the 2ms yaw frame.
      * Otherwise a busy CAN1 can repeatedly admit yaw and starve chassis. */
     if (!input_started || (uint32_t)(now - input_tx_tick) >= BOARD_CHASSIS_INPUT_PERIOD_MS)
@@ -421,15 +596,155 @@ void board_link_poll(void)
         VTM_Data_t snapshot;
         uint8_t data[8] = {0};
         uint16_t flags;
-        uint8_t enabled, reset;
+        uint8_t enabled, reset, pc_vel_active = 0, pc_vel_gimbal = 0;
+        uint8_t rc_online_link, rc_estop_link;
         uint32_t mask = lock_irq();
-        snapshot = key; enabled = board_motion_enabled(); reset = calibrate.flag;
+        /* 遥控是否在线，必须在这个位置先判：它是"授权能不能豁免急停"的唯一依据。
+         * 授权（CMD09）豁免的是「遥控器缺席」，不是「人按了急停」。 */
+        rc_online_link = (input_seen && fresh(input_tick, BOARD_RC_TIMEOUT_MS)) ? 1u : 0u;
+        /* rc_estop 原来**只**由 GIMBAL_TASK 从 key.sw_estop 刷新（Task/gimbal_task.c:251）。
+         * 只要云台任务不在跑（不切云台模式、或云台被单独禁用），这个全局就永远停在
+         * 上电头 SBUS failsafe 写下的 1 —— 现场表现：SwD 拨回非急停位，ch9 已经是 0，
+         * 但 rc_estop 仍是 1 → board_rc_estop_active() 恒真 → 底盘永远禁能，
+         * "解除急停"怎么都不行（2026-12-02 实测：ch9=-1 而 rc_estop=1，卡死）。
+         * 这里每 2ms 直接从 key.sw_estop 取一次并回写全局，让急停不再依赖云台任务；
+         * key.sw_estop 由 RC 中断每帧刷新（remote_control.c），是唯一可信来源。 */
+        rc_estop = key.sw_estop;
+        /* 在本拍第一次用到之前读进局部量，保证「在线判定」和「释放边沿判定」
+         * 用的是同一个快照，不会被中途刷新出撕裂（比如在线=旧、开关=新）。
+         * 后面本块内一律用 rc_estop_link，不再直接读全局。 */
+        rc_estop_link = rc_estop;
+        /* 自主授权下遥控缺席：SBUS failsafe 在上电头 3s（授权还没下发）里会把
+         * key.sw_estop 置 1，之后没有遥控帧来清它，rc_estop 就一直是 1，
+         * 底盘被永久禁能（CMD05 回 0x00 但车不动）。
+         * 只在**遥控离线**时清：遥控在线时 ch9 是唯一可信来源，清掉等于废掉
+         * 车边那一个物理急停（2026-11-28：授权态下 SwD 拨上去车不停，就是这个）。 */
+        if (autonomy_allow != 0u && rc_online_link == 0u) { key.sw_estop = 0u; }
+        snapshot = key;
+        /* 2026-12-05（F4 钳制·帧层兜底，未编译、未刷板）：
+         * 遥控不在线时，0x320 不允许把 key 里的摇杆值直通下板。
+         * 为什么只改 rc_apply_failsafe() 不够：那条路径只在**收到 SBUS 帧且
+         * flags 带 failsafe / frame-lost** 时才跑（remote_control.c 的 ISR 分支）；
+         * 接收机断电 / 拔线 / 线松时根本没有帧，ISR 不跑，failsafe 分支进不去，
+         * key.ch0/ch1 就永久停在最后一条正常帧的值上。
+         * 而 rc_online_link 走的是 input_tick 的 100ms 超时，能覆盖这种形态。
+         * 生效条件只有 rc_online_link == 0：遥控在线时行为一个字不变。
+         * 1024 = RC_CH_CENTER_CNT，与 pc_channel_for_speed(0.0f) 的返回值一致，
+         * 也就是「没有摇杆输入」。 */
+        if (rc_online_link == 0u)
+        {
+            snapshot.ch0 = (uint16_t)RC_CH_CENTER_CNT;
+            snapshot.ch1 = (uint16_t)RC_CH_CENTER_CNT;
+        }
+        /* ---- SwD 释放边沿：主动解除 PC 急停锁存（CMD04）-------------------
+         * 缺陷：pc_stop_active() 是 PC 用 0x04 写下的 latch，只有 PC 再发一条
+         * 0x04 data=0 才会清（User/PC/motion.c 的 case 4）。而
+         * board_motion_enabled() 第一行就是 if (pc_stop_active()) return 0，
+         * 所以在 board_rc_estop_active() 之前就被永久压住 —— 人把 SwD 从急停位
+         * 拨回来，底盘照样不动，现场只能重启上位机。这里补一条「人操作优先」的
+         * 解除通路，协议不动（沿用 0x04，不新增命令号、不改版本）。
+         *
+         * 三条安全前提，缺一不可：
+         *   1) rc_online_link != 0：遥控离线时 rc_estop 是陈旧值（上电头 3s 的
+         *      SBUS failsafe 就会把它留成 1），不能当成「人松手了」。离线一律不清。
+         *   2) rc_estop 本拍为 0 且**上一拍为 1**：只在真正的释放上升沿清一次。
+         *      每拍都清等于把 PC 急停废掉 —— PC 再也锁不住车，这是不能接受的。
+         *   3) 两个摇杆都在中位死区内才清：解锁瞬间不叠加任何平移指令，
+         *      否则使能位一变 1 就顶着正推的摇杆窜车。
+         *   边沿那一拍摇杆不在中位 → 本次不解（宁可让人重新拨一次开关，
+         *      也不要在摇杆推着的时候突然恢复使能）。
+         * 注意顺序：先解锁，再取 enabled，这样本拍下发的 0x320 bit11 就已经是 1，
+         * 不需要额外等一帧。 */
+        {
+            const int16_t d0 = (int16_t)snapshot.ch0 - RC_CH_CENTER_CNT;
+            const int16_t d1 = (int16_t)snapshot.ch1 - RC_CH_CENTER_CNT;
+            const int16_t idle = (int16_t)CHASSIS_RC_CENTER_DEADBAND;
+            const uint8_t sticks_centered =
+                (d0 <= idle && d0 >= -idle && d1 <= idle && d1 >= -idle) ? 1u : 0u;
+            if (rc_online_link != 0u && rc_estop_link == 0u &&
+                rc_estop_last_valid != 0u && rc_estop_last != 0u)
+            {
+                if (sticks_centered != 0u)
+                { pc_clear_stop(); ++rc_estop_release_count; }
+                else ++rc_estop_release_blocked_count;
+            }
+        }
+        /* 记下本拍状态给下一拍判边沿。离线时 valid 归 0：重新连上的第一拍很可能
+         * 还带着 failsafe 的残留值，不能当「释放」。 */
+        rc_estop_last = rc_estop_link;
+        rc_estop_last_valid = rc_online_link;
+        enabled = board_motion_enabled(); reset = calibrate.flag;
+        /* SwD 急停：直接把使能位拉低，下板会停止底盘平移、小陀螺与跟随。
+         * 这是现成通路，不需要改下板固件。
+         * 授权态不再豁免 —— 人在车边按急停必须无条件停车。
+         * 遥控离线时 rc_estop 是陈旧值（可能是上电头 failsafe 留下的），
+         * 不能据此锁死，否则「不开遥控器车不动」的老坑原样复现。 */
+        if (rc_online_link != 0u && rc_estop_link != 0u) { enabled = 0u; }
+#if BOARD_ROLE == BOARD_UPPER
+        /* PC 速度新鲜时顶替摇杆值，遥控仍保持"在线"（enabled 照旧），
+         * 所以底盘的安全门控不变，只是摇杆读数被替换。
+         * 注意必须同时要求 enabled：急停/输入失效时不能把上一次速度
+         * 混进帧里，否则解除急停的瞬间会顶着旧指令窜出去。 */
+        if (enabled != 0u && pc_vel_seen &&
+            (uint32_t)(HAL_GetTick() - pc_vel_tick) <= PC_COMMAND_TIMEOUT_MS)
+        {
+            /* 遥控器优先：摇杆离开中位（会产生真实平移速度）时，PC 让位，
+             * 摇杆原值直通；摇杆回中后才注入 PC 速度。
+             * 阈值用中位死区——反正死区内的摇杆输出本来就是零速。 */
+            const int16_t d0 = (int16_t)snapshot.ch0 - 1024;
+            const int16_t d1 = (int16_t)snapshot.ch1 - 1024;
+            const int16_t idle = (int16_t)CHASSIS_RC_CENTER_DEADBAND;
+            /* 遥控缺席（不开机/不接）时没有"摇杆"可让位，必须视为中位，
+             * 否则 key.ch0/ch1 恒为 0（偏移 -1024）会把 PC 速度永久挡在门外，
+             * 表现就是 CMD05 回 0x00「已接受」但底盘纹丝不动。
+             * rc_online_link 在外层已按 input_tick 判过，这里复用同一个口径。 */
+            const uint8_t rc_online = rc_online_link;
+            const uint8_t sticks_idle =
+                (rc_online == 0u) ||
+                ((d0 <= idle && d0 >= -idle && d1 <= idle && d1 >= -idle) ? 1u : 0u);
+            if (sticks_idle != 0u)
+            {
+                /* 下板：vx = axis(ch1)，vy = -axis(ch0) */
+                snapshot.ch1 = pc_channel_for_speed(pc_vx_mps);
+                snapshot.ch0 = pc_channel_for_speed(-pc_vy_mps);
+                /* bit4 告诉下板：这两路通道是 PC 速度，
+                 * bit5 告诉下板按哪个坐标系解释（见 chassis_task.c）。 */
+                pc_vel_active = 1;
+                pc_vel_active_latch = 1;
+                pc_vel_active_tick = HAL_GetTick();
+                pc_vel_gimbal = (uint8_t)(pc_get_velocity_frame() != 0u);
+            }
+        }
+        /* 2026-12-18 RC 避障守护（CMD 0x0B）：上位机用雷达/地图判定"行驶方向有障碍"
+         * 时下发 block=1。只把遥控平移通道钳回中位 —— 上面刚注入的 PC 速度
+         * （pc_vel_active=1）不受影响，自主导航有自己的保护；遥控离线时本来就已经
+         * 钳过中位，这里不重复。守护超时/上位机不在 → 自动退回纯遥控。 */
+        if (pc_vel_active == 0u && rc_online_link != 0u && board_rc_guard_active() != 0u)
+        {
+            snapshot.ch0 = (uint16_t)RC_CH_CENTER_CNT;
+            snapshot.ch1 = (uint16_t)RC_CH_CENTER_CNT;
+        }
+#endif
         unlock_irq(mask);
+        /* bit4 = PC 速度注入标记，bit5 = PC 速度坐标系（1=云台系/0=车体系），
+         * 两者只在注入时有效；bit6~9 仍为保留位恒发 0。帧布局与协议版本不变。
+         * 混搭：旧下板忽略 bit4/5 → 一切照旧（云台系），不拒帧；
+         *       旧上板恒发 0 → 新下板按"遥控摇杆"走云台系，即旧行为。 */
         flags = (BOARD_PROTOCOL_VERSION << 12) | (enabled << 11) | ((reset != 0) << 10) |
-                ((snapshot.key_f != 0) << 9) | ((snapshot.key_shift != 0) << 8) |
-                ((snapshot.key_d != 0) << 7) | ((snapshot.key_a != 0) << 6) |
-                ((snapshot.key_s != 0) << 5) | ((snapshot.key_w != 0) << 4) |
-                ((snapshot.btn_l != 0) << 3) | ((snapshot.pause != 0) << 2) | (snapshot.sw & 3u);
+                (0u << 9) | (0u << 8) |
+                (0u << 7) | (0u << 6) |
+                ((pc_vel_gimbal != 0u) << 5) | ((pc_vel_active != 0u) << 4) |
+                (0u << 3) |   /* bit3 跟随位恒 0：跟随功能已停用（见 Task/chassis_task.c）——
+                               * key.btn_l 与 key.sw_estop 同源自 ch9，开跟随就等于按急停，
+                               * 且下板收不到真正的跟随请求，所以这里不再下传。 */
+                /* SwD 已改作急停：不再把 pause 位传给下板，
+                 * 否则按下急停会让底盘进小陀螺。 */
+                /* SwB(ch7) 恢复为小陀螺：把 pause 位重新传给下板 */
+                ((snapshot.pause != 0) << 2) |
+                /* ch6(SwA) 已改作上板巡逻开关，不能再用它切换下板模式：
+                 * SwA 默认位会把下板切进键鼠模式，摇杆和小陀螺全部失效。
+                 * 强制 sw=0（遥控模式），下板始终响应摇杆。 */
+                (0u & 3u);
         put16(data, (int16_t)snapshot.ch0); put16(data + 2, (int16_t)snapshot.ch1);
         put16(data + 4, (int16_t)flags); data[6] = input_seq + 1u; data[7] = checksum(data);
         if (transmit(&hcan1, BOARD_CHASSIS_INPUT_ID, data))
@@ -442,10 +757,43 @@ void board_link_poll(void)
             input_seq++; input_tx_tick = now; input_started = 1;
         }
     }
+    /* 只在 PC 速度有效期内发角速度帧：总线 1Mbps 已经接近饱和，
+     * 常发会挤掉下板的 0x32F 状态帧（下板自动重传是关的，仲裁失败即丢）。
+     * en 转 0 后停发，下板靠 200ms 新鲜度超时 + 使能位回落，不需要常发零帧。 */
+    /* 这里只决定"要不要发"（带宽），不承担安全门控——使能/急停由下板的
+     * board_pc_omega_fresh() 一处判掉。 */
+    const uint8_t omega_en_now = (pc_vel_seen &&
+        (uint32_t)(HAL_GetTick() - pc_vel_tick) <= PC_COMMAND_TIMEOUT_MS) ? 1u : 0u;
+    if (omega_en_now == 0u) omega_started = 0;   /* 下次需要时立刻发 */
+    if (omega_en_now && (!omega_started || (uint32_t)(now - omega_tx_tick) >= 20u))
+    {
+        /* PC 角速度：CMD05 的 wz 走独立帧（0x320 的 8 字节已经占满）。
+         * 只在 PC 速度新鲜期内使能；超时后下板回落到小陀螺/跟随。 */
+        uint8_t data[8] = {0};
+        float w = pc_wz_rps;
+        if (w > 32.0f) w = 32.0f;
+        if (w < -32.0f) w = -32.0f;
+        put16(data, (int16_t)(w * 1000.0f));
+        data[2] = 1u;   /* 进到这里就说明 board_motion_enabled() 成立；急停时停发 */
+        data[3] = omega_seq + 1u;
+        data[4] = BOARD_PROTOCOL_VERSION; data[5] = 0x5C; data[6] = 0x3A;
+        data[7] = checksum(data);
+        if (transmit(&hcan1, BOARD_CHASSIS_OMEGA_ID, data))
+        { omega_seq++; omega_started = 1; }
+        /* 发送失败也推进时间戳：CAN1 满载时不要每 1ms 重试一次，
+         * 否则角速度帧自己把总线压死（实测 1Mbps 已用到 ~9 成）。 */
+        omega_tx_tick = now;
+    }
     if (!yaw_started || (uint32_t)(now - yaw_tx_tick) >= BOARD_YAW_PERIOD_MS)
     {
         uint8_t data[8] = {0};
-        put16(data, yaw_command); data[2] = board_yaw_enabled(); data[3] = yaw_seq + 1u;
+        put16(data, yaw_command);
+        /* 急停必须同时切断云台：0x320 的使能位只管底盘平移/小陀螺/跟随，
+         * 云台走独立的 0x321。之前这里只用了 board_yaw_enabled()，
+         * 急停时 yaw 仍以约 1100 的指令堵转（实测 0rpm、约 1.1~1.3A，
+         * 长期发热），下板侧 yaw_enable=0 后才会把输出清零。 */
+        data[2] = (uint8_t)(board_yaw_enabled() && (rc_estop == 0u));
+        data[3] = yaw_seq + 1u;
         data[4] = BOARD_PROTOCOL_VERSION; data[5] = 0x55; data[6] = 0xAA;
         data[7] = checksum(data);
         if (transmit(&hcan1, BOARD_YAW_COMMAND_ID, data))

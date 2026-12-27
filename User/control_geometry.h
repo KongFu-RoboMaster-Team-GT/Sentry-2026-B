@@ -48,6 +48,18 @@ static inline float control_encoder_yaw(uint16_t encoder, uint16_t zero, float s
     if (delta < -4096) delta += 8192;
     return control_wrap_deg((float)delta * (360.0f / 8192.0f) * sign);
 }
+/* 单圈编码器计数 → 绝对角度（度），不归一化。用于只需要 sin/cos 的场合。 */
+static inline float control_encoder_deg(float counts, float zero)
+{
+    return (counts - zero) * (360.0f / 8192.0f);
+}
+/* 遥控通道原始值 → 去掉中位死区的整数偏差；中位与死区由调用方按配置给出。 */
+static inline int16_t control_rc_delta(uint16_t channel, int16_t center, int16_t deadband)
+{
+    int16_t delta = (int16_t)channel - center;
+    if ((delta > -deadband) && (delta < deadband)) return 0;
+    return delta;
+}
 static inline float control_slew(float target, float current, float step)
 {
     float delta = target - current;

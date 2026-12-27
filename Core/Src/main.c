@@ -33,6 +33,7 @@
 /* USER CODE BEGIN Includes */
 #include "BMI088driver.h"
 #include "remote_control.h"
+#include "bsp_dwt.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -110,6 +111,9 @@ int main(void)
   MX_USART6_UART_Init();
 	MX_USB_DEVICE_Init();
   /* USER CODE BEGIN 2 */
+  /* DWT 是 BMI088 校准（DWT_Delay / DWT_GetTimeline_s）的前置条件：
+   * 不初始化时 CPU_FREQ_Hz 为 0，延时空转、10s 超时永不成立。 */
+  DWT_Init(SystemCoreClock / 1000000U);
 #if BOARD_ROLE != BOARD_LOWER
   remote_control_init();
   HAL_TIM_PWM_Start(&htim10, TIM_CHANNEL_1);

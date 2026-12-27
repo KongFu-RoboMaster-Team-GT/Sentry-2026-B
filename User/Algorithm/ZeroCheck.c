@@ -1,22 +1,7 @@
 #include "ZeroCheck.h"
 
-void zerocheckecddji(float *target, float *now)
-{
-    float _target = *target;
-    float _now = *now;
-    
-    float diff = _target - _now;
-
-    if (diff > 4096.0f)  //半圈编码器�?�数: 8192 / 2
-    {
-        *now += 8192;
-    }
-    else if (diff < -4092.0f)
-    {
-        *now -= 8192;
-    }
-}
-
+/* Fold the target angle next to the current one so the 180/-180 boundary
+ * cannot command a full-circle reverse rotation. */
 void zerocheckangle(float *target_angle, float *now_angle)
 {
     float target = *target_angle;
@@ -33,4 +18,3 @@ void zerocheckangle(float *target_angle, float *now_angle)
         *target_angle += 360.0f;
     }
 }
-

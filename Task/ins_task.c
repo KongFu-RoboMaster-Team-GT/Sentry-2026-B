@@ -21,10 +21,7 @@ uint8_t accel_temp_dma_tx_buf[SPI_DMA_ACCEL_TEMP_LENGHT] = {0xA2,0xFF,0xFF,0xFF}
 volatile uint8_t gyro_update_flag = 0;
 volatile uint8_t accel_update_flag = 0;
 volatile uint8_t accel_temp_update_flag = 0;
-volatile uint8_t mag_update_flag = 0;
 volatile uint8_t imu_start_dma_flag = 0;
-
-static uint8_t temp_flag = 0;
 
 static void imu_cmd_spi_dma(void);
 static void imu_temp_control(PID_t *imu, IMU_t *imu_data);
@@ -93,6 +90,23 @@ void INS_TASK(void const *pvParameters)
         Get_Angle1(&mahony);
     }
     
+}
+
+/* PC 协议层（CMD10）读板载 IMU 的唯一入口：gyro 单位 rad/s、accel 单位 m/s^2，
+ * （BMI088_ACCEL_3G_SEN 已含 9.80665，驱动出来就是 SI，别再乘一次 g——
+ *  2026-12-05 更正：这里原写"单位 g"，上位机据此多乘了一次，bag 实测 |a| 放大 9.80665 倍。）
+ * yaw 为 Mahony 航向（度）。fastlio2 若消费这条 IMU，imu_accel_in_g 必须为 false。
+ * 做成访问器而不是让协议层直接碰 GYRO/ACCEL/mahony：协议层不该依赖
+ * CMSIS-DSP 头，主机测试（tests/protocol_arm.c）也只需一个桩。 */
+void ins_get_imu_sample(float gyro[3], float accel[3], float *yaw_deg)
+{
+    uint8_t i;
+    for (i = 0; i < 3; i++)
+    {
+        gyro[i] = GYRO.Out[i];
+        accel[i] = ACCEL.Out[i];
+    }
+    if (yaw_deg) *yaw_deg = mahony.YAW;
 }
 
 static void imu_temp_control(PID_t *imu, IMU_t *imu_data)

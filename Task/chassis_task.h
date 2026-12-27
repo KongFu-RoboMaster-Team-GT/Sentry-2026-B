@@ -13,7 +13,6 @@
 #define WHEEL_TO_CORE_DISTANCE 0.22873f
 #define WHEEL_RADIUS 0.075f
 #define GEAR_RATIO 19.20320856f
-#define init_ecd 2700.0f
 
 typedef struct 
 {   

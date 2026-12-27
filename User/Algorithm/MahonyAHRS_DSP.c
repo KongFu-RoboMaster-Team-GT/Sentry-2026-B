@@ -4,14 +4,6 @@
 
 MahonyAHRS mahony;
 
-//快速平方根倒数
-float invsqrt_DSP(float x)
-{
-    float32_t result;
-    arm_sqrt_f32(x, &result);
-    return 1.0f / result;
-}
-
 static void normalize(float32_t *vec, uint32_t size)
 {
     float32_t norm;

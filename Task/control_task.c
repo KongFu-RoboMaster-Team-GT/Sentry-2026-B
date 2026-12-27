@@ -66,6 +66,10 @@ void CONTROL_TASK(void const * argument)
 
         taskENTER_CRITICAL();
         memcpy(frame_buf, VTM_Rx_Buf, RX_BUF_SIZE);
+        /* VTM 帧不携带 sw_patrol/sw_spin/sw_friction/sw_estop/rc6~9，
+         * 这些字段由另一路输入（DBUS）维护；先拷贝当前值再解析，
+         * 避免把未初始化的栈内容写回全局 key。 */
+        parsed_key = key;
         taskEXIT_CRITICAL();
 
         if (frame_buf[0] == 0xA9 && frame_buf[1] == 0x53 && verify_crc16_check_sum(frame_buf, VTM_FRAME_SIZE))
@@ -79,16 +83,10 @@ void CONTROL_TASK(void const * argument)
 #endif
             taskEXIT_CRITICAL();
 
-            if (key.key_b == 1)
-            {
-							calibrate.flag = 1;
-                if(calibrate_taskHandle != NULL)
-                    xTaskNotifyGive(calibrate_taskHandle);
-            }
-						else if (key.key_b == 0)
-						{
-							calibrate.flag = 0;
-						}
+            /* key_b 为单比特键：按下=1 进入校准，松开=0 退出。 */
+            calibrate.flag = (uint8_t)key.key_b;
+            if (key.key_b == 1 && calibrate_taskHandle != NULL)
+                xTaskNotifyGive(calibrate_taskHandle);
         }
 
     }
@@ -126,34 +124,10 @@ static void VTM_Data_Parsing(uint8_t *p_frame, VTM_Data_t *out_data)
     out_data->dial   = ((p_frame[8] >> 1) | (p_frame[9] << 7)) & 0x07FF;
     out_data->trigger = (p_frame[9] >> 4) & 0x01;
 
-    // 3. 鼠标解析 (16位有符号)
-    out_data->mouse_x = (int16_t)(p_frame[10] | (p_frame[11] << 8));
-    out_data->mouse_y = (int16_t)(p_frame[12] | (p_frame[13] << 8));
-    out_data->mouse_z = (int16_t)(p_frame[14] | (p_frame[15] << 8));
-    
-    out_data->mouse_btn_l = p_frame[16] & 0x03;
-    out_data->mouse_btn_r = (p_frame[16] >> 2) & 0x03;
-    out_data->mouse_btn_m = (p_frame[16] >> 4) & 0x03;
-
-    // 4. 键盘所有按键读取 (提取位图中的每一位)
+    // 3. 键鼠位已删除：VTM 帧 21 字节布局不变（CRC 覆盖整帧），
+    //    但鼠标/键区位不再解析进结构体。仅保留 key_b（校准入口）。
     uint16_t key_v = (uint16_t)(p_frame[17] | (p_frame[18] << 8));
-    
-    out_data->key_w     = (key_v & KEY_W_BIT)     ? 1 : 0;
-    out_data->key_s     = (key_v & KEY_S_BIT)     ? 1 : 0;
-    out_data->key_a     = (key_v & KEY_A_BIT)     ? 1 : 0;
-    out_data->key_d     = (key_v & KEY_D_BIT)     ? 1 : 0;
-    out_data->key_shift = (key_v & KEY_SHIFT_BIT) ? 1 : 0;
-    out_data->key_ctrl  = (key_v & KEY_CTRL_BIT)  ? 1 : 0;
-    out_data->key_q     = (key_v & KEY_Q_BIT)     ? 1 : 0;
-    out_data->key_e     = (key_v & KEY_E_BIT)     ? 1 : 0;
-    out_data->key_r     = (key_v & KEY_R_BIT)     ? 1 : 0;
-    out_data->key_f     = (key_v & KEY_F_BIT)     ? 1 : 0;
-    out_data->key_g     = (key_v & KEY_G_BIT)     ? 1 : 0;
-    out_data->key_z     = (key_v & KEY_Z_BIT)     ? 1 : 0;
-    out_data->key_x     = (key_v & KEY_X_BIT)     ? 1 : 0;
-    out_data->key_c     = (key_v & KEY_C_BIT)     ? 1 : 0;
-    out_data->key_v     = (key_v & KEY_V_BIT)     ? 1 : 0;
-    out_data->key_b     = (key_v & KEY_B_BIT)     ? 1 : 0;
+    out_data->key_b = (key_v & KEY_B_BIT) ? 1 : 0;
 
     out_data->crc = (uint16_t)(p_frame[19] | (p_frame[20] << 8));
 }

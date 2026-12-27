@@ -1,4 +1,5 @@
 /* Actual receiver, CAN routing, transport, PID and local chassis task under ARM. */
+#include "../User/PC/motion.c"
 #include "../User/board_link.c"
 #include "../User/Middleware/drv_CAN_receive.c"
 #include "../User/remote_control.c"
@@ -13,29 +14,36 @@
 #define MOUSE_X_MAP (-1.0f)
 #define MOUSE_Y_MAP (-1.0f)
 typedef struct { float YAW, PITCH, g_smc[3]; } test_mahony_t;
+
+/* CMD10 的板载 IMU 桩：固定已知样本，供字节级断言。 */
+void ins_get_imu_sample(float gyro[3], float accel[3], float *yaw_deg)
+{
+    gyro[0] = 0.01f; gyro[1] = -0.02f; gyro[2] = 0.03f;
+    accel[0] = 0.0f; accel[1] = 0.0f; accel[2] = 1.0f;
+    if (yaw_deg) *yaw_deg = 12.5f;
+}
 #include "../User/PC/motion.h"
 typedef struct {
     float target_yaw, target_pitch, yaw_output, pitch_output, measured_yaw, yaw_error;
 } gimbal_t;
 test_mahony_t mahony;
-usb_t usb;
 #define rc_control test_gimbal_rc_control
-#define km_control test_gimbal_km_control
+#define pc_aim_suppressed test_gimbal_pc_aim_suppressed
 #define rc_delta_with_deadband test_gimbal_rc_delta_with_deadband
 #include "../Task/gimbal_task.c"
 #undef rc_control
-#undef km_control
+#undef pc_aim_suppressed
 #undef rc_delta_with_deadband
 #if BOARD_ROLE == BOARD_UPPER
 #include "../User/Heat/heat_control.c"
 #define output_map test_shooter_output_map
-#define rc_control test_shooter_rc_control
-#define km_control test_shooter_km_control
+#define shooter_gate_update test_shooter_gate_update
 #include "../Task/shooter_task.c"
 #undef output_map
-#undef rc_control
-#undef km_control
-motion_t motion;
+#undef shooter_gate_update
+#endif
+/* LOWER 的功率限制读裁判系统（stub）；SINGLE 不引用 referee，不定义。 */
+#if BOARD_ROLE == BOARD_UPPER || BOARD_ROLE == BOARD_LOWER
 Referee_System_t referee;
 #endif
 
@@ -69,6 +77,9 @@ static uint32_t local_steps, local_tx_start;
 static uint32_t gimbal_steps, gimbal_previous_tick;
 static uint32_t shooter_steps;
 static uint8_t test_shooter_loop;
+static uint32_t jam_steps;
+static uint8_t test_jam_loop;
+static void test_jam_hook(void);
 #endif
 #if BOARD_ROLE == BOARD_LOWER
 static uint32_t local_input_loss_start;
@@ -78,12 +89,20 @@ static uint8_t test_chassis_spin_loop, spin_sequence;
 static uint32_t spin_steps;
 static uint16_t spin_flags, spin_ch1, spin_encoder;
 static float previous_spin_omega;
+static uint8_t test_power_loop;
+static uint32_t power_steps, power_seq, power_fallback_base, power_active_base;
+static uint16_t power_flags, power_ch1;
+static int16_t power_next_speed;
+static float power_prev_scale;
 static void input_frame(uint8_t seq, uint16_t flags, uint8_t corrupt);
 static void input_frame_xy(uint8_t seq, uint16_t flags, uint8_t corrupt, uint16_t ch0, uint16_t ch1);
+static float test_power_sent_w(void);
 #endif
 
 void test_done(void) { for (;;) {} }
 #define CHECK(expr) do { ++test_assertions; if (!(expr)) { test_failed_line = __LINE__; test_done(); } } while (0)
+/* 失败探针：宿主脚本在断言失败时打印这些变量，便于定位到具体 step。 */
+uint32_t test_probe_step, test_probe_fric0, test_probe_fric1, test_probe_trigger;
 void *memcpy(void *dst, const void *src, size_t n)
 {
     uint8_t *d = dst; const uint8_t *s = src;
@@ -121,7 +140,18 @@ void arm_sin_cos_f32(float theta, float *s, float *c)
     else if (control_abs(angle - 90.0f) < 0.0001f) { *s = 1; *c = 0; }
     else if (control_abs(angle + 90.0f) < 0.0001f) { *s = -1; *c = 0; }
     else if (control_abs(angle + 180.0f) < 0.0001f) { *s = 0; *c = -1; }
-    else CHECK(0); /* These tests deliberately use cardinal angles only. */
+    /* 非直角：用级数算，别用 CHECK(0) 把"测试用了非直角"变成"测试失败"。
+     * 直角分支在上面，仍保证 0/±90/180/270 的精确值。 */
+    else
+    {
+        float rad = angle * 0.017453292519943295f;
+        float x2;
+        if (rad > 3.14159265f) rad -= 6.28318531f;
+        if (rad < -3.14159265f) rad += 6.28318531f;
+        x2 = rad * rad;
+        *s = rad * (1.0f - x2 / 6.0f * (1.0f - x2 / 20.0f * (1.0f - x2 / 42.0f)));
+        *c = 1.0f - x2 / 2.0f * (1.0f - x2 / 12.0f * (1.0f - x2 / 30.0f));
+    }
 }
 uint32_t HAL_CAN_GetTxMailboxesFreeLevel(CAN_HandleTypeDef *can)
 {
@@ -181,6 +211,19 @@ static void feedback(CAN_HandleTypeDef *can, uint32_t id, int16_t speed)
     put16(rx_data + 2, speed);
     rx_pending = 1; HAL_CAN_RxFifo0MsgPendingCallback(can);
 }
+#if BOARD_ROLE == BOARD_UPPER
+/* 拨弹电机反馈（可注入 given_current，用于堵转 / 热量场景） */
+static void feedback_trigger(int16_t speed, int16_t current)
+{
+    rx_header.StdId = 0x203; rx_header.IDE = CAN_ID_STD;
+    rx_header.RTR = CAN_RTR_DATA; rx_header.DLC = 8;
+    memset(rx_data, 0, 8);
+    put16(rx_data, 6128);
+    put16(rx_data + 2, speed);
+    put16(rx_data + 4, current);
+    rx_pending = 1; HAL_CAN_RxFifo0MsgPendingCallback(&hcan1);
+}
+#endif
 #if BOARD_ROLE == BOARD_LOWER
 static void feedback_yaw_ecd(uint16_t encoder)
 {
@@ -202,7 +245,7 @@ void osDelayUntil(uint32_t *wake, uint32_t period)
         CHECK(lower_diag.chassis_loop_count == local_steps);
         CHECK(lower_diag.ch1 == 1354 && lower_diag.mode == 0);
         CHECK(lower_diag.chassis_command[0] == get16(sent_chassis));
-        CHECK(lower_diag.diagnostic_version == 1 && lower_diag.control_max_gap_ms <= 1);
+        CHECK(lower_diag.diagnostic_version == 3 && lower_diag.control_max_gap_ms <= 1);
         if (local_steps >= 102 && local_steps <= 110)
         {
             CHECK(lower_diag.input_reason == 3 && lower_diag.last_input_loss_reason == 3);
@@ -214,9 +257,16 @@ void osDelayUntil(uint32_t *wake, uint32_t period)
             CHECK(lower_diag.input_reason == 0 && lower_diag.last_input_loss_reason == 3);
             CHECK(lower_diag.input_loss_count == local_input_loss_start + 1);
         }
-        if (local_steps == 120) CHECK(lower_diag.wheel_output_sign_flip_count[0] > 10);
+        if (local_steps == 120) CHECK(lower_diag.wheel_output_sign_flip_count[2] > 10); /* ID 1 = LR */
+        if (local_steps == 1)
+        {
+            uint8_t wheel;
+            for (wheel = 0; wheel < 4; ++wheel)
+                CHECK(chassis[wheel].K_P == 0.25f && chassis[wheel].K_I == 0.1f && chassis[wheel].K_D == 0.0f);
+        }
+#else
+        CHECK(chassis[0].K_P == 0.45f && chassis[0].K_I == 0.1f && chassis[0].K_D == 0.0f);
 #endif
-        CHECK(chassis[0].K_P == 0.95f && chassis[0].K_I == 0.1f && chassis[0].K_D == 0.0f);
         CHECK(control_abs(chassis_motion.gimbal_target_vx -
                           (310.0f / 763.0f * (783.0f / 660.0f))) < 0.00001f);
         if (local_steps >= 102 && local_steps <= 110)
@@ -259,8 +309,8 @@ void osDelayUntil(uint32_t *wake, uint32_t period)
         {
             CHECK(get16(sent_chassis) == 0 && !lower_diag.braking);
             CHECK(lower_diag.zero_request_count == 1);
-            CHECK(chassis_motion.wheel_target_omega[0] == 0);
-            CHECK(chassis_motion.motor_output_value[0] == 0 && chassis[0].Integral_Error == 0);
+            CHECK(chassis_motion.wheel_target_omega[2] == 0);
+            CHECK(chassis_motion.motor_output_value[2] == 0 && chassis[2].Integral_Error == 0);
             feedback(&hcan2, 0x201, 200); /* Neutral feedback disturbance must not re-arm. */
         }
         else if (chassis_stop_steps == 3)
@@ -279,7 +329,8 @@ void osDelayUntil(uint32_t *wake, uint32_t period)
         {
             CHECK(lower_diag.stale_wheel_mask == 1 && get16(sent_chassis) == 0);
             CHECK(lower_diag.feedback_stale_count[0] == 1);
-            CHECK(get16(sent_chassis + 2) > 0 && chassis[0].Integral_Error == 0);
+            CHECK(get16(sent_chassis + 2) < 0 && chassis[2].Integral_Error == 0);
+            CHECK(get16(sent_chassis + 4) < 0 && get16(sent_chassis + 6) > 0);
             feedback(&hcan2, 0x201, 0);
         }
         else if (chassis_stop_steps == 6)
@@ -311,12 +362,33 @@ void osDelayUntil(uint32_t *wake, uint32_t period)
             CHECK(lower_diag.input_loss_count == local_input_loss_start + 2);
             CHECK(!lower_diag.idle_latched && !lower_diag.braking);
             CHECK(lower_diag.stale_wheel_mask == 0);
-            CHECK(get16(sent_chassis) > 0 && get16(sent_chassis + 2) > 0);
-            CHECK(get16(sent_chassis + 4) < 0 && get16(sent_chassis + 6) < 0);
+            if (chassis_stop_steps <= 1007)
+            {
+                CHECK(get16(sent_chassis) > 0 && get16(sent_chassis + 2) < 0);
+                CHECK(get16(sent_chassis + 4) < 0 && get16(sent_chassis + 6) > 0);
+            }
+            /* Same forward stick at left, rear, right and front headings.
+             * Check actual CAN 0x200 bytes, not just the internal wheel targets. */
+            if (chassis_stop_steps >= 1007 && chassis_stop_steps <= 1011)
+            {
+                static const uint16_t ecd[] = {0x0883, 4244, 6292, 148};
+                static const int8_t signs[4][4] = {
+                    { 1,  1, -1, -1}, {-1,  1,  1, -1},
+                    {-1, -1,  1,  1}, { 1, -1, -1,  1}
+                };
+                uint32_t sample = chassis_stop_steps - 1007;
+                if (sample > 0)
+                {
+                    CHECK(chassis_motion.chassis_target_omega == 0);
+                    for (i = 0; i < 4; ++i)
+                        CHECK(get16(sent_chassis + 2 * i) * signs[sample - 1][i] > 0);
+                }
+                if (sample < 4) feedback_yaw_ecd(ecd[sample]);
+            }
             for (i = 0; i < 4; ++i) feedback(&hcan2, 0x201 + i, 0);
             if ((chassis_stop_steps - 7) % 10 == 0)
                 input_frame_xy((uint8_t)(45 + (chassis_stop_steps - 7) / 10), 0x0800, 0, 1024, 1354);
-            if (chassis_stop_steps >= 1007)
+            if (chassis_stop_steps >= 1011)
             {
                 test_chassis_stop_loop = 0; test_chassis_spin_loop = 1;
                 spin_sequence = 146; spin_flags = 0x080Cu; spin_ch1 = 1354;
@@ -346,7 +418,7 @@ void osDelayUntil(uint32_t *wake, uint32_t period)
         if (spin_steps <= 900)
         {
             CHECK(!lower_diag.idle_latched && !lower_diag.braking);
-            CHECK(chassis_follow_enabled && follow_pid.Integral_Error == 0); /* Spin beats follow. */
+            CHECK(!chassis_follow_enabled); /* Follow is disabled for good (see chassis_task.c). */
             CHECK(control_abs(chassis_motion.gimbal_target_vx - forward) < 0.00001f);
             if (spin_steps == 900)
             {
@@ -359,7 +431,7 @@ void osDelayUntil(uint32_t *wake, uint32_t period)
             float expected_x[4] = {0, -1, 0, 1};
             float expected_y[4] = {1, 0, -1, 0};
             uint16_t next_encoder[4] = {CHASSIS_YAW_ZERO_ECD + 4096,
-                CHASSIS_YAW_ZERO_ECD - 2048, CHASSIS_YAW_ZERO_ECD, CHASSIS_YAW_ZERO_ECD};
+                (CHASSIS_YAW_ZERO_ECD + 8192u - 2048u) % 8192u, CHASSIS_YAW_ZERO_ECD, CHASSIS_YAW_ZERO_ECD};
             uint8_t direction = (uint8_t)(spin_steps - 901);
             CHECK(control_abs(chassis_motion.chassis_target_vx - expected_x[direction] * forward) < 0.0001f);
             CHECK(control_abs(chassis_motion.chassis_target_vy - expected_y[direction] * forward) < 0.0001f);
@@ -377,8 +449,14 @@ void osDelayUntil(uint32_t *wake, uint32_t period)
             CHECK(chassis_motion.chassis_target_vx == 0 && chassis_motion.chassis_target_vy == 0);
             CHECK(chassis_motion.chassis_target_omega == CHASSIS_SPIN_OMEGA_RPS);
             CHECK(!lower_diag.idle_latched); /* Centered sticks still spin. */
+            /* Inspect the CAN frame after mapping and power limiting, with
+             * stationary simulated wheels. SwB must not reproduce forward. */
+            CHECK(get16(sent_chassis) > 0);
             for (i = 1; i < 4; ++i)
+            {
                 CHECK(chassis_motion.wheel_target_omega[i] == chassis_motion.wheel_target_omega[0]);
+                CHECK(get16(sent_chassis + 2 * i) == get16(sent_chassis));
+            }
             spin_flags = 0x0800u;
         }
         if (spin_steps == 2100)
@@ -389,7 +467,7 @@ void osDelayUntil(uint32_t *wake, uint32_t period)
         }
         if (spin_steps == 2101)
         {
-            CHECK(!lower_diag.idle_latched && chassis_motion.chassis_target_omega > 0);
+            CHECK(!lower_diag.idle_latched && chassis_motion.chassis_target_omega < 0);
             input_frame_xy(++spin_sequence, 0x0004u, 0, 1024, spin_ch1);
         }
         if (spin_steps == 2102)
@@ -399,15 +477,183 @@ void osDelayUntil(uint32_t *wake, uint32_t period)
             CHECK(gimbal_vx_applied == 0 && gimbal_vy_applied == 0 && chassis_omega_applied == 0);
             for (i = 0; i < 4; ++i)
                 CHECK(get16(sent_chassis + 2 * i) == 0 && chassis[i].Integral_Error == 0);
-            test_done();
+            /* Hand over to the power-limit phase: the referee stub is still
+             * zeroed (offline), so the 60W default source must engage.
+             * Feed CAN ID 1..4 with +v, -v, -v, +v
+             * (matching the forward command signs). v=3000 puts |omega|
+             * far above the wheel target -> PID commands reverse -> all
+             * four wheels regenerate (the false-limit regression case).
+             * v=720 keeps omega below target with equal signs -> driving.
+             * v=0 is stall, covered only by the copper-loss term. */
+            test_chassis_spin_loop = 0;
+            test_power_loop = 1;
+            power_steps = 0;
+            power_seq = ++spin_sequence;
+            power_flags = 0x0800u;
+            power_ch1 = 1807; /* Full forward in the simulated power-limit phase. */
+            power_next_speed = 3000;
+            power_fallback_base = lower_diag.power_limit_fallback_count;
+            power_active_base = lower_diag.power_limit_active_count;
+            power_prev_scale = 0;
+            input_frame_xy((uint8_t)spin_sequence, 0x0800u, 0, 1024, power_ch1);
         }
         for (i = 0; i < 4; ++i) feedback(&hcan2, 0x201 + i, 0);
         feedback_yaw_ecd(spin_encoder);
         if (spin_steps % 10 == 0)
             input_frame_xy(++spin_sequence, spin_flags, 0, 1024, spin_ch1);
     }
+    if (test_power_loop)
+    {
+        uint8_t i;
+        float p;
+        ++power_steps;
+        CHECK(period == 1);
+        if (power_steps == 1)
+        {
+            /* Skip the 1.5 m/s^2 input slew: pre-apply the full stick. */
+            gimbal_vx_applied = chassis_rc_axis(power_ch1);
+            gimbal_vy_applied = 0;
+            chassis_omega_applied = 0;
+        }
+        if (power_steps >= 2) CHECK(lower_diag.input_reason == 0);
+        if (power_steps >= 3 && power_steps <= 29)
+        {
+            /* Phase A - plug/reversal: I and omega oppose on all four
+             * wheels (pure regeneration). Ke*I*omega sums to ~-312W and
+             * the copper term adds +80W, so the signed model floors the
+             * estimate at 0 and must NOT clamp the outputs; scale only
+             * recovers from the 0.75 stall steady state. */
+            CHECK(lower_diag.power_est_w == 0.0f);
+            CHECK(lower_diag.power_limit_scale > power_prev_scale);
+            CHECK(lower_diag.power_limit_source == 1 && lower_diag.power_limit_w == 60);
+            CHECK(lower_diag.power_limit_fallback_count == power_fallback_base);
+        }
+        if (power_steps == 30)
+        {
+            /* The old double-abs model would clamp scale to ~0.16 here.
+             * Braking reverses the CAN ID 1..4 forward signs to -++-. */
+            CHECK(lower_diag.power_limit_scale > 0.9f);
+            CHECK(get16(sent_chassis) < -7000 && get16(sent_chassis + 2) > 7000);
+            CHECK(get16(sent_chassis + 4) > 7000 && get16(sent_chassis + 6) < -7000);
+        }
+        if (power_steps == 31) power_next_speed = 720;
+        if (power_steps >= 33 && power_steps <= 58)
+        {
+            /* Phase B - driving over the 60W default: omega=720rpm
+             * (75.38 rad/s) aligned with saturated +/-10A commands.
+             * Full-stick wheel target is ~215 rad/s, so the PID saturates
+             * even with the lower speed-loop gain.
+             * Raw estimate = 4*(Ke*10*75.38) + 0.2*4*10^2 = 154.8W.
+             * Scaling the current also shrinks the quadratic copper
+             * term, so the sent commands land BELOW the limit
+             * (~41W), which is still a hard cap at 60W. */
+            p = test_power_sent_w();
+            CHECK(p <= CHASSIS_POWER_DEFAULT_W * 1.01f && p > 30.0f);
+            CHECK(lower_diag.power_est_w > 150.0f && lower_diag.power_est_w < 200.0f);
+            CHECK(lower_diag.power_limit_scale < 0.5f);
+            CHECK(lower_diag.power_limit_source == 1 && lower_diag.power_limit_w == 60);
+            CHECK(lower_diag.power_limit_fallback_count == power_fallback_base);
+            CHECK(lower_diag.power_limit_active_count > power_active_base);
+        }
+        if (power_steps == 61) power_next_speed = 0;
+        if (power_steps >= 63 && power_steps <= 78)
+        {
+            /* Phase C - stall: back-EMF term is zero, the copper term
+             * alone bounds the estimate at R*sum(I^2) = 80W, which is
+             * correctly limited (the old model estimated 0 here). */
+            p = test_power_sent_w();
+            CHECK(p <= CHASSIS_POWER_DEFAULT_W * 1.01f && p > 40.0f);
+            CHECK(control_abs(lower_diag.power_est_w - 80.0f) < 5.0f);
+            CHECK(lower_diag.power_limit_scale > 0.70f && lower_diag.power_limit_scale < 0.80f);
+            CHECK(lower_diag.power_limit_source == 1 && lower_diag.power_limit_w == 60);
+        }
+        if (power_steps == 81)
+        {
+            /* Referee online: 120W limit must replace the default. */
+            referee.Referee_Status = Referee_Status_ENABLE;
+            referee.Robot_Status.Chassis_Power_Max = 120;
+            referee.Last_Rx_Tick = tick;
+            power_next_speed = 720;
+        }
+        if (power_steps >= 83 && power_steps <= 98)
+        {
+            p = test_power_sent_w();
+            CHECK(p <= 120.0f * 1.01f && p > 80.0f);
+            CHECK(lower_diag.power_est_w > 150.0f && lower_diag.power_est_w < 200.0f);
+            CHECK(lower_diag.power_limit_scale > 0.6f && lower_diag.power_limit_scale < 0.8f);
+            CHECK(lower_diag.power_limit_source == 0 && lower_diag.power_limit_w == 120);
+            CHECK(lower_diag.power_limit_fallback_count == power_fallback_base);
+        }
+        if (power_steps == 101)
+        {
+            referee.Referee_Status = Referee_Status_DISABLE;
+            referee.Robot_Status.Chassis_Power_Max = 0;
+        }
+        if (power_steps >= 103 && power_steps <= 104)
+        {
+            /* Back offline: default source returns and counts one edge. */
+            p = test_power_sent_w();
+            CHECK(p <= CHASSIS_POWER_DEFAULT_W * 1.01f);
+            CHECK(lower_diag.power_limit_scale < 0.5f);
+            CHECK(lower_diag.power_limit_source == 1 && lower_diag.power_limit_w == 60);
+            CHECK(lower_diag.power_limit_fallback_count == power_fallback_base + 1);
+        }
+        if (power_steps == 105)
+        {
+            /* Garbage referee value: 65535 must clamp to the 300W macro. */
+            referee.Referee_Status = Referee_Status_ENABLE;
+            referee.Robot_Status.Chassis_Power_Max = 65535;
+            referee.Last_Rx_Tick = tick;
+            power_next_speed = 720;
+        }
+        if (power_steps >= 107 && power_steps <= 108)
+        {
+            p = test_power_sent_w();
+            CHECK(p <= CHASSIS_POWER_REFEREE_MAX_W * 1.01f);
+            CHECK(lower_diag.power_limit_source == 0 && lower_diag.power_limit_w == 300);
+        }
+        if (power_steps == 110)
+            referee.Robot_Status.Chassis_Power_Max = 120;
+        if (power_steps >= 110 && power_steps <= 120)
+            referee.Last_Rx_Tick = tick; /* Packets keep arriving. */
+        if (power_steps >= 112 && power_steps <= 120)
+            CHECK(lower_diag.power_limit_source == 0 && lower_diag.power_limit_w == 120);
+        if (power_steps >= 121 && power_steps <= 1121)
+        {
+            /* No packet refresh since step 120: still inside the 1s window.
+             * The body runs one tick behind this hook, so the flip lands
+             * at hook step 1122. */
+            CHECK(referee.Referee_Status == Referee_Status_ENABLE);
+            CHECK(lower_diag.power_limit_source == 0 && lower_diag.power_limit_w == 120);
+        }
+        if (power_steps >= 1122)
+        {
+            /* >1s without packets: offline detection fires and the 60W
+             * default source returns (second fallback edge). */
+            CHECK(referee.Referee_Status == Referee_Status_DISABLE);
+            p = test_power_sent_w();
+            CHECK(p <= CHASSIS_POWER_DEFAULT_W * 1.01f);
+            CHECK(lower_diag.power_limit_source == 1 && lower_diag.power_limit_w == 60);
+            CHECK(lower_diag.power_limit_fallback_count == power_fallback_base + 2);
+        }
+        if (power_steps == 1124) test_done();
+        power_prev_scale = lower_diag.power_limit_scale;
+        /* Forward in CAN ID order: +--+. */
+        feedback(&hcan2, 0x201, power_next_speed);
+        feedback(&hcan2, 0x202, (int16_t)-power_next_speed);
+        feedback(&hcan2, 0x203, (int16_t)-power_next_speed);
+        feedback(&hcan2, 0x204, power_next_speed);
+        feedback_yaw_ecd(CHASSIS_YAW_ZERO_ECD);
+        if (power_steps % 10 == 0)
+            input_frame_xy((uint8_t)(++power_seq), power_flags, 0, 1024, power_ch1);
+    }
 #endif
 #if BOARD_ROLE == BOARD_UPPER
+    if (test_jam_loop)
+    {
+        test_jam_hook();
+        return;
+    }
     if (test_shooter_loop)
     {
         ++shooter_steps;
@@ -415,31 +661,37 @@ void osDelayUntil(uint32_t *wake, uint32_t period)
         CHECK(get16(last_data + 6) == 0);
         CHECK(shooter[0].K_P == 0.15f && shooter[0].K_I == 0.3f && shooter[0].K_D == 0.002f);
         CHECK(shooter[1].Out_Max == 10 && shooter[2].K_P == 0.1f && shooter[2].K_I == 0.02f);
-        if (shooter_steps == 1 || shooter_steps == 4 || shooter_steps == 6 || shooter_steps == 207)
+        if (shooter_steps == 1 || shooter_steps == 4)
         {
             CHECK(get16(last_data) == 0 && get16(last_data + 2) == 0 && get16(last_data + 4) == 0);
         }
         else
         {
+            test_probe_step = shooter_steps;
+            test_probe_fric0 = (uint32_t)(int16_t)get16(last_data);
+            test_probe_fric1 = (uint32_t)(int16_t)get16(last_data + 2);
+            test_probe_trigger = (uint32_t)(int16_t)get16(last_data + 4);
             CHECK(get16(last_data) < 0 && get16(last_data + 2) > 0 && get16(last_data + 4) > 0);
         }
-        if (shooter_steps == 1) rc_ctrl.rc.ch[8] = -1;
+        /* SwC(ch8)=发射机构总开关：拨上后摩擦轮与拨弹一起闭环。
+         * 场景：step1 关（零输出）→ step1 末拨上 → step2 起三路饱和输出；
+         * step3 末拉起校准 → step4 急停清零 → step4 末恢复，step5 起持续输出。 */
+        /* SwC=发射机构总开关：测试直接写 key.sw_friction（rc_control 读的是
+         * 解析后的 key，不是 rc_ctrl 原始帧）。 */
+        if (shooter_steps == 1) key.sw_friction = 1;
         if (shooter_steps == 2)
         {
             CHECK(get16(last_data) == -8192 && get16(last_data + 2) == 8192);
             CAN_cmd_pitch(500);
-            CHECK(last_id == 0x1FE && get16(last_data + 2) == 500);
+            CHECK(last_id == 0x1FE && get16(last_data + 4) == 500);
         }
         if (shooter_steps == 3) calibrate.flag = 1;
-        if (shooter_steps == 4) { CHECK(shooter_control.shoot_flag == 1); calibrate.flag = 0; }
-        if (shooter_steps == 5 || shooter_steps == 7) rc_ctrl.rc.ch[8] = 0;
-        if (shooter_steps == 6) rc_ctrl.rc.ch[8] = 1;
+        if (shooter_steps == 4) { CHECK(shooter_control.shoot_flag == 0); calibrate.flag = 0; }
         board_note_input();
         if (shooter_steps == 207)
         {
             test_shooter_loop = 0;
             tick = 3000; key.sw = 1; key.ch2 = key.ch3 = 1024;
-            key.mouse_x = key.mouse_y = 0; key.mouse_btn_r = 0;
             calibrate.flag = 0; mahony.YAW = 179; mahony.PITCH = 0;
             mahony.g_smc[0] = mahony.g_smc[1] = mahony.g_smc[2] = 0;
             board_note_input(); test_gimbal_loop = 1;
@@ -452,7 +704,61 @@ void osDelayUntil(uint32_t *wake, uint32_t period)
         ++gimbal_steps;
         CHECK(tick == gimbal_previous_tick + 1u); /* No post-delay catch-up burst. */
         gimbal_previous_tick = tick;
-        if (gimbal_steps != 64) CHECK(control_abs(yaw.error.tar_differential) < 0.001f);
+        if (gimbal_steps > 344)
+        {
+            /* SwA: ramp, steady clockwise scan, stick takeover, restart and stop.
+             * Feed the commanded angle back as an ideal plant each millisecond. */
+            static float cruise_start;
+            uint32_t elapsed = gimbal_steps - 344;
+            float rate = yaw_diag.target_rate_dps;
+            if (elapsed <= 250)
+                CHECK(control_abs(rate + 0.572958f * elapsed) < 0.05f);
+            if (elapsed == 250) cruise_start = gimbal.target_yaw;
+            if (elapsed == 450)
+            {
+                CHECK(control_abs(gimbal.target_yaw - cruise_start + 28.64789f) < 0.01f);
+                CHECK(yaw_diag.fault == YAW_FAULT_NONE);
+                key.ch3 = 1684;
+            }
+            if (elapsed == 451)
+            {
+                CHECK(control_abs(rate + 120.0f) < 0.05f);
+                key.ch3 = 1024;
+            }
+            if (elapsed == 452)
+            {
+                CHECK(control_abs(rate + 0.572958f) < 0.05f);
+                key.sw_patrol = 0;
+            }
+            if (elapsed == 453)
+            {
+                CHECK(control_abs(rate) < 0.01f);
+                key.sw_patrol = 1;
+            }
+            if (elapsed == 454)
+            {
+                CHECK(control_abs(rate + 0.572958f) < 0.05f);
+                calibrate.flag = 1;
+            }
+            if (elapsed == 455)
+            {
+                CHECK(yaw_command == 0 && gimbal.yaw_output == 0);
+                calibrate.flag = 0;
+            }
+            if (elapsed == 456)
+            {
+                CHECK(control_abs(rate + 0.572958f) < 0.05f);
+                test_done();
+            }
+            mahony.YAW = control_wrap_deg(gimbal.target_yaw);
+            mahony.g_smc[2] = rate / CONTROL_RAD_TO_DEG;
+            board_note_input();
+            return;
+        }
+        /* 74~76 是 CMD01 门控步：CMD01 增量本身就产生目标差分（速度前馈），
+         * 不适用"目标差分为零"的稳态断言。 */
+        if (gimbal_steps != 64 && !(gimbal_steps >= 74 && gimbal_steps <= 76))
+            CHECK(control_abs(yaw.error.tar_differential) < 0.001f);
         if (gimbal_steps == 1)
         {
             CHECK(yaw.param.J == 0.8f && yaw.param.K == 120 && yaw.param.c == 8);
@@ -506,7 +812,7 @@ void osDelayUntil(uint32_t *wake, uint32_t period)
             CHECK(yaw_diag.fault == YAW_FAULT_NONE);
             CHECK(gimbal.yaw_output == -YAW_OUTPUT_LIMIT && yaw_command == -16384);
 #endif
-            CHECK(gimbal.pitch_output != 0 && get16(last_data + 2) != 0); /* Pitch remains independent. */
+            CHECK(gimbal.pitch_output != 0 && get16(last_data + 4) != 0); /* Pitch remains independent. */
             board_link_poll();
             CHECK(board_motion_enabled() && board_armed == 1);
             CHECK(input_tx_count == input_count_before + 1);
@@ -579,7 +885,7 @@ void osDelayUntil(uint32_t *wake, uint32_t period)
         {
             CHECK(gimbal.yaw_output == 0 && yaw_command == 0);
             CHECK(control_finite(gimbal.pitch_output) && gimbal.pitch_output != 0);
-            CHECK(last_id == 0x1FE && get16(last_data + 2) != 0);
+            CHECK(last_id == 0x1FE && get16(last_data + 4) != 0);
             mahony.YAW = 90.99f;
         }
         else if (gimbal_steps == 68)
@@ -609,22 +915,172 @@ void osDelayUntil(uint32_t *wake, uint32_t period)
         else if (gimbal_steps == 71)
         {
             union { uint32_t bits; float value; } invalid;
-            CHECK(gimbal.pitch_output == 0 && get16(last_data + 2) == 0);
+            CHECK(gimbal.pitch_output == 0 && get16(last_data + 4) == 0);
             CHECK(control_finite(gimbal.yaw_output) && gimbal.yaw_output < 0);
             invalid.bits = 0x7FC00000u;
             mahony.PITCH = 0; mahony.g_smc[1] = invalid.value;
         }
         else if (gimbal_steps == 72)
         {
-            CHECK(gimbal.pitch_output == 0 && get16(last_data + 2) == 0);
+            CHECK(gimbal.pitch_output == 0 && get16(last_data + 4) == 0);
             CHECK(control_finite(gimbal.yaw_output) && gimbal.yaw_output < 0);
             mahony.g_smc[1] = 0;
         }
-        else if (gimbal_steps >= 73)
+        else if (gimbal_steps >= 73 && gimbal_steps <= 77)
         {
+            /* ch2 仍在手动位，ch3 回中时只接受 yaw；ch3 偏离或急停则整帧丢弃。 */
+            static const uint8_t aim_frame[] = {0xAA,0x55,1,9,0,0,0x48,0x41,0,0,0x70,0xC0,1,0xC4};
+            static float base_yaw, base_pitch;
             CHECK(control_finite(gimbal.pitch_output) && gimbal.pitch_output != 0);
-            CHECK(control_finite(gimbal.yaw_output) && gimbal.yaw_output < 0);
-            test_done();
+            if (gimbal_steps == 73)
+            {
+                /* CMD01 尚未消费：target 落后于 measured，yaw 输出为负 */
+                CHECK(control_finite(gimbal.yaw_output) && gimbal.yaw_output < 0);
+                key.ch3 = 1024; key.sw_estop = 0u; calibrate.flag = 0;
+                CHECK(!pc_stop_active());
+                base_yaw = gimbal.target_yaw; base_pitch = gimbal.target_pitch;
+                usbreceive(aim_frame, sizeof(aim_frame));
+            }
+            else if (gimbal_steps == 74)
+            {
+                /* ch3 回中但 ch2 仍为 1354：yaw +12.5，pitch 服从手动绝对角。 */
+                CHECK(!test_gimbal_pc_aim_suppressed());
+                CHECK(control_abs(gimbal.target_yaw - base_yaw - 12.5f) < 0.001f);
+                CHECK(control_abs(gimbal.target_pitch - base_pitch) < 0.001f);
+                key.ch3 = 1807;   /* 遥控 yaw 摇杆接管 */
+                usbreceive(aim_frame, sizeof(aim_frame));
+            }
+            else if (gimbal_steps == 75)
+            {
+                float y = 1, p = 1;
+                /* 遥控在控制：CMD01 被忽略且待执行量被清空（不补执行） */
+                CHECK(test_gimbal_pc_aim_suppressed());
+                CHECK(!pc_take_aim(&y, &p) && y == 0 && p == 0);
+                key.ch3 = 1024;   /* 回中恢复 */
+                usbreceive(aim_frame, sizeof(aim_frame));
+            }
+            else if (gimbal_steps == 76)
+            {
+                /* 恢复后 CMD01 重新生效：相对当前姿态 +12.5（rc 释放锁已把
+                 * target 归位 measured，CMD01 增量叠加其上） */
+                CHECK(!test_gimbal_pc_aim_suppressed());
+                CHECK(control_abs(gimbal.target_yaw - gimbal.measured_yaw - 12.5f) < 0.001f);
+                CHECK(control_abs(gimbal.target_pitch - base_pitch) < 0.001f);
+                key.sw_estop = 1u;   /* SwD 急停 */
+                usbreceive(aim_frame, sizeof(aim_frame));
+            }
+            else
+            {
+                float y = 1, p = 1;
+                /* SwD 急停：CMD01 恒被忽略（本步收到的指令也被清空） */
+                CHECK(test_gimbal_pc_aim_suppressed());
+                CHECK(!pc_take_aim(&y, &p) && y == 0 && p == 0);
+                /* Simulate the board task refreshing SwD after release. */
+                key.sw_estop = rc_estop = 0u;
+                key.ch2 = key.ch3 = 1024;
+            }
+        }
+        /* CMD01 at 20 Hz, real GIMBAL_TASK + SMC + CAN at 1 kHz.
+         * Inject after the iteration: step 78 consumed at age 0 ms, before osDelayUntil. */
+        if (gimbal_steps >= 77)
+        {
+            static uint8_t delta[] = {0xAA,0x55,1,9, 0,0,0,0, 0,0,0x80,0xBF, 0,0};
+            if (gimbal_steps == 77 || gimbal_steps == 127 || gimbal_steps == 329 ||
+                gimbal_steps == 331 || gimbal_steps == 333)
+            {
+                delta[13] = frame_sum(delta, 13); /* yaw 0, pitch -1 degree, fire off */
+                usbreceive(delta, sizeof(delta));
+            }
+            if (gimbal_steps >= 78 && gimbal_steps <= 328)
+            {
+                float expected = gimbal_steps <= 127 ? -1.0f : -2.0f;
+                CHECK(control_abs(gimbal.target_pitch - expected) < 0.001f);
+                CHECK(pitch.flag == EISMC && pitch.error.tar_now == gimbal.target_pitch);
+                CHECK(control_abs(gimbal.pitch_output) <= PITCH_CMD_LIMIT);
+                CHECK(last_bus == &GIMBAL_PITCH_CAN && last_id == CAN_GIMBAL_ALL_ID);
+                CHECK(get16(last_data + 4) == (int16_t)gimbal.pitch_output);
+                if (gimbal_steps == 127 || gimbal_steps == 328)
+                    CHECK(get16(last_data + 4) != 0);
+            }
+            if (gimbal_steps == 329) CHECK(gimbal.target_pitch == 0); /* age 201 ms */
+            if (gimbal_steps == 330)
+            {
+                CHECK(gimbal.target_pitch == -1.0f);
+                key.ch2 = 1354;
+            }
+            if (gimbal_steps == 331 || gimbal_steps == 332)
+            {
+                CHECK(control_abs(gimbal.target_pitch + 16.0f) < 0.001f);
+                if (gimbal_steps == 332) key.ch2 = 1024;
+            }
+            if (gimbal_steps == 333) CHECK(gimbal.target_pitch == 0); /* no replay */
+            if (gimbal_steps == 334)
+            {
+                CHECK(gimbal.target_pitch == -1.0f);
+                calibrate.flag = 1;
+            }
+            if (gimbal_steps == 335)
+            {
+                CHECK(gimbal.pitch_output == 0);
+                calibrate.flag = 0;
+            }
+            if (gimbal_steps == 336)
+            {
+                CHECK(gimbal.target_pitch == 0);
+                delta[11] = 0x3F; /* +1 degree */
+                delta[13] = frame_sum(delta, 13);
+                usbreceive(delta, sizeof(delta));
+            }
+            if (gimbal_steps == 337)
+            {
+                CHECK(gimbal.target_pitch == 1);
+                delta[10] = delta[11] = 0; /* zero delta is not an absolute reset */
+                delta[13] = frame_sum(delta, 13);
+                usbreceive(delta, sizeof(delta));
+            }
+            if (gimbal_steps == 338)
+            {
+                union { uint32_t bits; float value; } invalid;
+                CHECK(gimbal.target_pitch == 1);
+                invalid.bits = 0x7FC00000u;
+                mahony.g_smc[1] = invalid.value;
+            }
+            if (gimbal_steps == 339)
+            {
+                CHECK(gimbal.pitch_output == 0 && get16(last_data + 4) == 0);
+                mahony.g_smc[1] = 0;
+            }
+            if (gimbal_steps == 340)
+            {
+                CHECK(gimbal.target_pitch == 0); /* no stale target on recovery */
+                key.ch2 = 1043; /* +19: RC must not add a bias to the PC reference. */
+                delta[10] = 0x80; delta[11] = 0x3F;
+                delta[13] = frame_sum(delta, 13);
+                usbreceive(delta, sizeof(delta));
+            }
+            if (gimbal_steps == 341)
+            {
+                CHECK(gimbal.target_pitch == 1);
+                key.ch2 = 1044; /* +20: immediate takeover, discard same-tick increment. */
+                usbreceive(delta, sizeof(delta));
+            }
+            if (gimbal_steps == 342)
+            {
+                CHECK(control_abs(gimbal.target_pitch + 32.0f * 20 / 660) < 0.001f);
+                key.ch2 = 1005; /* -19: back in deadband, no replay. */
+            }
+            if (gimbal_steps == 343)
+            {
+                CHECK(gimbal.target_pitch == 0);
+                key.ch2 = 1004;
+            }
+            if (gimbal_steps == 344)
+            {
+                CHECK(control_abs(gimbal.target_pitch - 32.0f * 20 / 660) < 0.001f);
+                key.ch2 = key.ch3 = 1024;
+                key.sw ^= 1u; /* Reset yaw target and guard as on a switch edge. */
+                key.sw_patrol = 1;
+            }
         }
         board_note_input();
     }
@@ -671,12 +1127,283 @@ static void yaw_frame(uint8_t seq, uint8_t enable, uint8_t corrupt)
     d[7] = checksum(d) ^ corrupt;
     board_link_receive(BOARD_YAW_COMMAND_ID, d);
 }
+/* Independent re-estimate of chassis power from the actually sent CAN
+ * commands and the injected feedback, mirroring the signed model. */
+static float test_power_sent_w(void)
+{
+    uint8_t i;
+    float p = 0;
+    for (i = 0; i < 4; ++i)
+    {
+        /* 线上指令未经 chassis_wheel_sign 处理，反馈 wheel_now_omega 已乘过符号；
+         * 两者不在同一符号系，必须在这里补上同一个符号才能相乘。 */
+        float amp = (float)(int16_t)get16(sent_chassis + 2 * chassis_wheel_map[i]) * chassis_wheel_sign[i] / 819.2f;
+        p += CHASSIS_POWER_BACK_EMF_K * amp * chassis_motion.wheel_now_omega[i] +
+             CHASSIS_MOTOR_RESISTANCE_OHM * amp * amp;
+    }
+    return p;
+}
 #endif
+#include "usb_cdc_arm.c"
+#include "serial_protocol_arm.c"
+#if BOARD_ROLE == BOARD_UPPER
+static void test_heat_dynamic(void)
+{
+    HeatPredict_t hp;
+    memset(&referee, 0, sizeof referee);
+
+    /* 裁判在线：Qmax/Qcd 必须跟随 Robot_Status 刷新（等级 / 热量冷却 Buff 生效） */
+    referee.Referee_Status = Referee_Status_ENABLE;
+    referee.Robot_Status.Booster_Heat_Max = 400;
+    referee.Robot_Status.Booster_Heat_CD = 60;
+    HeatPredict_Init(&hp, ROBOT_INFANTRY, INFANTRY_HEAT_MODE_BURST, 0.001f, 7000);
+    HeatPredict_Update(&hp, &referee, 0.0f, 0.0f, 800.0f);
+    CHECK(hp.Qmax == 400.0f && hp.Qcd == 60.0f);
+
+    /* 裁判离线：保持 Init 默认值，不允许被 0 覆盖 */
+    referee.Referee_Status = Referee_Status_DISABLE;
+    referee.Robot_Status.Booster_Heat_Max = 0;
+    referee.Robot_Status.Booster_Heat_CD = 0;
+    HeatPredict_Init(&hp, ROBOT_INFANTRY, INFANTRY_HEAT_MODE_BURST, 0.001f, 7000);
+    HeatPredict_Update(&hp, &referee, 0.0f, 0.0f, 800.0f);
+    CHECK(hp.Qmax == 230.0f && hp.Qcd == 14.0f);
+}
+
+/* 热量→射速三段线性映射：Q 扫描单调性 / 无阶跃 / Q>=Qmax 归零 / 冷却恢复 */
+static void test_heat_ramp(void)
+{
+    HeatPredict_t hp;
+    const float desire = 30.0f, max_rate = 30.0f;
+    const float step = 0.5f;
+    /* 步兵爆发模式: d=10, Qcd=14, Qmax=230, W = d + Qcd*T_ramp = 24,
+     * 降速区斜率 = (30 - 14/10) / 14 ≈ 2.04 点热量每 1 发/秒，
+     * 相邻调用最大合法差值 = 斜率*step + 底部回滞跳变 r_balance(1.4) < 2.5 */
+    float prev, r, r_balance;
+    int i;
+
+    HeatPredict_Init(&hp, ROBOT_INFANTRY, INFANTRY_HEAT_MODE_BURST, 0.001f, 7000);
+
+    /* 1. Q 从 0 扫到 Qmax：输出单调不增、有界、不越限 */
+    hp.Qnow = 0.0f;
+    prev = HeatPredict_ComputeSafeFireRate(&hp, desire, max_rate);
+    CHECK(prev == desire); /* 热量为空 → 满速 */
+    for (i = 1; i <= 460; ++i)
+    {
+        hp.Qnow = step * (float)i; /* 0.5 → 230 = Qmax */
+        r = HeatPredict_ComputeSafeFireRate(&hp, desire, max_rate);
+        CHECK(r <= prev + 1e-4f);            /* 单调不增 */
+        CHECK(r >= 0.0f && r <= max_rate);   /* 输出范围 */
+        float drop = prev - r;
+        if (drop < 0.0f) drop = 0.0f;
+        float rise = r - prev;
+        if (rise < 0.0f) rise = 0.0f;
+        CHECK(rise <= 2.5f && drop <= 2.5f); /* 无阶跃（相邻差值双向有界） */
+        prev = r;
+    }
+    CHECK(prev == 0.0f); /* 扫到 Qmax 必须停射 */
+
+    /* 2. Q >= Qmax 时为 0（含超限） */
+    hp.Qnow = 230.0f;
+    CHECK(HeatPredict_ComputeSafeFireRate(&hp, desire, max_rate) == 0.0f);
+    hp.Qnow = 500.0f;
+    CHECK(HeatPredict_ComputeSafeFireRate(&hp, desire, max_rate) == 0.0f);
+
+    /* 3. 段边界连续：room = W 处满速，room = d 处降至冷却平衡射速（回滞下限） */
+    r_balance = 14.0f / 10.0f;
+    hp.Qnow = 230.0f - 24.0f; /* room = W → t = 1 → 满速 */
+    CHECK(HeatPredict_ComputeSafeFireRate(&hp, desire, max_rate) == desire);
+    hp.Qnow = 230.0f - 10.0f; /* room = d → t = 0 → 冷却平衡射速，热量不再增长 */
+    CHECK(HeatPredict_ComputeSafeFireRate(&hp, desire, max_rate) == r_balance);
+
+    /* 4. 冷却后恢复：从 Q=229 停射开始，按 Qcd 自然衰减至余量 >= W 后满速 */
+    hp.Qnow = 229.0f;
+    CHECK(HeatPredict_ComputeSafeFireRate(&hp, desire, max_rate) == 0.0f);
+    for (i = 0; i < 2000; ++i) /* 2000ms 衰减 28 点，229 → 201 < Qmax - W */
+        HeatPredict_Update(&hp, &referee, 0.0f, 0.0f, 800.0f);
+    CHECK(HeatPredict_ComputeSafeFireRate(&hp, desire, max_rate) == desire);
+
+    /* 5. 英雄 42mm：d=100, Qcd=24, Qmax=200，W = 124 */
+    HeatPredict_Init(&hp, ROBOT_HERO, INFANTRY_HEAT_MODE_BURST, 0.001f, 7000);
+    hp.Qnow = 100.0f; /* room = 100 = d → 冷却平衡射速 24/100 */
+    r = HeatPredict_ComputeSafeFireRate(&hp, desire, max_rate);
+    CHECK(r == 24.0f / 100.0f);
+    hp.Qnow = 199.0f; /* room < d → 停射 */
+    CHECK(HeatPredict_ComputeSafeFireRate(&hp, desire, max_rate) == 0.0f);
+    hp.Qnow = 60.0f;  /* room = 140 >= W → 满速 */
+    CHECK(HeatPredict_ComputeSafeFireRate(&hp, desire, max_rate) == desire);
+}
+
+/* 拨弹堵转反转退弹：真实 SHOOTER_TASK 循环驱动（osDelayUntil 钩子逐步推进）。
+ * 场景：正常射弹（热量机进 PRECHECK，无热量增长）→ 堵转 150ms（电流超限、
+ * 转速 0）→ 进入反转（输出 -2000、热量检测被屏蔽不虚增）→ 反转 300ms 后回
+ * NORMAL 重新正转 → 反转中关 SwC 立即退出并清零输出。 */
+static void test_jam_hook(void)
+{
+    ++jam_steps;
+    CHECK(last_id == 0x200);
+    if (jam_steps == 1)
+    {
+        CHECK(shooter_control.shoot_flag == 1);
+        CHECK(shooter_control.jam_state == SHOOTER_TRIGGER_NORMAL);
+        feedback_trigger(4800, 0); /* 正常射弹：转速 800rpm(/6) 跟上目标 */
+    }
+    else if (jam_steps <= 159)
+    {
+        CHECK(shooter_control.jam_state == SHOOTER_TRIGGER_NORMAL);
+        CHECK(get16(last_data) == -8192 && get16(last_data + 2) == 8192);
+        if (jam_steps >= 11) CHECK(get16(last_data + 4) > 0); /* 堵转中拨弹仍正转饱和 */
+        if (jam_steps == 2) CHECK(hp.state == HEAT_PRECHECK);
+        if (jam_steps == 10)
+        {
+            CHECK(hp.Qnow == 0.0f); /* 正常射弹阶段无热量虚增 */
+            feedback_trigger(0, (int16_t)(SHOOTER_JAM_CURRENT_TH + 500)); /* 堵转：转速 0、电流超限 */
+        }
+        if (jam_steps == 11) CHECK(hp.state == HEAT_SUSPECT); /* 电流超限进嫌疑 */
+        if (jam_steps == 159) CHECK(shooter_control.jam_timer == SHOOTER_JAM_DETECT_MS - 1);
+    }
+    else if (jam_steps == 160)
+    {
+        /* 堵转持续满 150ms → 进入反转：拨弹通道输出小幅负电流，摩擦轮仍闭环 */
+        CHECK(shooter_control.jam_state == SHOOTER_TRIGGER_REVERSE);
+        CHECK(get16(last_data) == -8192 && get16(last_data + 2) == 8192);
+        CHECK(get16(last_data + 4) == SHOOTER_REVERSE_CURRENT);
+        CHECK(hp.Qnow == 0.0f && hp.state == HEAT_SUSPECT); /* 屏蔽：状态冻结、无虚增 */
+        feedback_trigger(0, (int16_t)SHOOTER_REVERSE_CURRENT); /* 反转期注入负电流反馈 */
+    }
+    else if (jam_steps <= 459)
+    {
+        /* 反转 300ms 期间：热量检测整次跳过，状态机与热量完全冻结 */
+        CHECK(shooter_control.jam_state == SHOOTER_TRIGGER_REVERSE);
+        CHECK(get16(last_data + 4) == SHOOTER_REVERSE_CURRENT);
+        CHECK(hp.Qnow == 0.0f && hp.state == HEAT_SUSPECT);
+        if (jam_steps == 459)
+        {
+            CHECK(shooter_control.reverse_timer == SHOOTER_JAM_REVERSE_MS - 1);
+            feedback_trigger(0, (int16_t)(SHOOTER_JAM_CURRENT_TH + 500)); /* 解冻第一拍：正转浪涌仍超阈值 */
+        }
+    }
+    else if (jam_steps == 460)
+    {
+        /* 反转 300ms 满 → 回 NORMAL：热控状态机复位、从 STOP 干净起步 */
+        CHECK(shooter_control.jam_state == SHOOTER_TRIGGER_NORMAL);
+        CHECK(shooter_control.jam_timer == 0 && shooter_control.reverse_timer == 0);
+        CHECK(get16(last_data + 4) > 0);
+        CHECK(hp.Qnow == 0.0f && hp.state == HEAT_STOP && hp.suspect_time == 0.0f);
+        feedback_trigger(0, (int16_t)(SHOOTER_JAM_CURRENT_TH + 500)); /* 浪涌再保持 1ms */
+    }
+    else if (jam_steps == 461)
+    {
+        /* 转速仍 0：电流超限也不进检测（PRECHECK 需先见转速） */
+        CHECK(hp.state == HEAT_STOP && hp.suspect_time == 0.0f && hp.Qnow == 0.0f);
+        feedback_trigger(0, 0); /* 退弹成功：电流回落（旧缺陷在此 15ms 后误 CONFIRM） */
+    }
+    else if (jam_steps == 462)
+    {
+        CHECK(hp.state == HEAT_STOP && hp.Qnow == 0.0f);
+        feedback_trigger(4800, 0); /* 转速回升 + 电流回落：STOP→PRECHECK 干净起步 */
+    }
+    else if (jam_steps <= 480)
+    {
+        /* 解冻后 20ms：无 CONFIRM 虚增、热量为 0（旧实现此时已误 CONFIRM +10） */
+        CHECK(hp.state == HEAT_PRECHECK && hp.Qnow == 0.0f);
+    }
+    else if (jam_steps == 481)
+    {
+        CHECK(hp.state == HEAT_PRECHECK && hp.Qnow == 0.0f);
+        /* 关断打断路径：反转中关 SwC，退出反转时热控状态机同样复位 */
+        shooter_control.jam_state = SHOOTER_TRIGGER_REVERSE;
+        shooter_control.reverse_timer = 0;
+        feedback_trigger(0, 0); /* 关断后反转电流消失 = 电流回落（旧缺陷触发条件） */
+        key.sw_friction = 0;
+    }
+    else if (jam_steps <= 497)
+    {
+        /* 关断后 16ms：旧实现冻结 SUSPECT + 电流回落 → 误 CONFIRM；修复后 STOP 不动 */
+        CHECK(shooter_control.shoot_flag == 0);
+        CHECK(shooter_control.jam_state == SHOOTER_TRIGGER_NORMAL);
+        CHECK(get16(last_data) == 0 && get16(last_data + 2) == 0 && get16(last_data + 4) == 0);
+        CHECK(hp.state != HEAT_CONFIRM && hp.Qnow == 0.0f);
+    }
+    else
+    {
+        CHECK(shooter_control.shoot_flag == 0);
+        CHECK(shooter_control.jam_state == SHOOTER_TRIGGER_NORMAL);
+        CHECK(get16(last_data) == 0 && get16(last_data + 2) == 0 && get16(last_data + 4) == 0);
+        CHECK(hp.state == HEAT_STOP && hp.suspect_time == 0.0f && hp.Qnow == 0.0f);
+        /* 结束：链回常规 shooter 场景测试（模式同 shooter 钩子 207 步后的接力） */
+        test_jam_loop = 0;
+        feedback(&hcan1, 0x201, 0); feedback(&hcan1, 0x202, 0); feedback(&hcan1, 0x203, 0);
+        key.sw = 0; rc_ctrl.rc.ch[8] = 0; key.sw_friction = 0;
+        board_note_input(); test_shooter_loop = 1;
+        SHOOTER_TASK(0);
+    }
+    board_note_input();
+}
+#endif /* BOARD_ROLE == BOARD_UPPER */
+
 void test_main(void)
 {
     uint32_t count;
+    test_usb_transport();
+    test_serial_protocol();
+#if BOARD_ROLE == BOARD_UPPER
+    test_heat_dynamic();
+    test_heat_ramp();
+#endif
     tick = 1000;
     CHECK(board_diag.role == BOARD_ROLE && board_diag.protocol_version == 3);
+    /* CMD09 自主授权（无遥控也能执行 PC 速度）+ CMD10 板载 IMU 快照。 */
+    {
+        static const uint8_t autonomy_on[]  = {0xAA, 0x55, 9, 1, 1, 0x0B};
+        static const uint8_t autonomy_off[] = {0xAA, 0x55, 9, 1, 0, 0x0A};
+        static const uint8_t autonomy_bad[] = {0xAA, 0x55, 9, 1, 2, 0x0C};
+        static const uint8_t imu_req[]      = {0xAA, 0x55, 10, 0, 0x0A};
+        uint8_t *reply_data; uint16_t reply_size, guard = 0;
+        union { float f; uint32_t u; } rd;
+
+        CHECK(!pc_autonomy_active());
+        usbreceive(autonomy_on, sizeof(autonomy_on));
+        CHECK(pc_autonomy_active() && board_autonomy_enabled() == 1);
+        usbreceive(autonomy_bad, sizeof(autonomy_bad));
+        CHECK(pc_autonomy_active());            /* 非法值不改变现值 */
+        usbreceive(autonomy_off, sizeof(autonomy_off));
+        CHECK(!pc_autonomy_active() && board_autonomy_enabled() == 0);
+
+#if BOARD_ROLE == BOARD_UPPER
+        /* 授权的核心目的：遥控器零偏/不开机时也要能动，但急停仍然优先。 */
+        CHECK(!board_motion_enabled());
+        usbreceive(autonomy_on, sizeof(autonomy_on));
+        CHECK(board_motion_enabled());
+        usbreceive(autonomy_off, sizeof(autonomy_off));
+        CHECK(!board_motion_enabled());
+#endif
+
+        usbreceive(imu_req, sizeof(imu_req));
+        reply_size = 0;
+        while (guard++ < 16 && pc_tx_peek(&reply_data, &reply_size))
+        {
+            if (reply_size >= 5 && reply_data[2] == 10)
+            {
+                CHECK(reply_size == 37);        /* CMD10 的 32B DATA + 5B 开销 */
+                CHECK(reply_data[3] == 32);
+                rd.u = (uint32_t)reply_data[4] | ((uint32_t)reply_data[5] << 8) |
+                       ((uint32_t)reply_data[6] << 16) | ((uint32_t)reply_data[7] << 24);
+                CHECK(rd.f == 0.01f);           /* 桩 gyro[0] */
+                rd.u = (uint32_t)reply_data[8] | ((uint32_t)reply_data[9] << 8) |
+                       ((uint32_t)reply_data[10] << 16) | ((uint32_t)reply_data[11] << 24);
+                CHECK(rd.f == -0.02f);          /* 桩 gyro[1] */
+                rd.u = (uint32_t)reply_data[24] | ((uint32_t)reply_data[25] << 8) |
+                       ((uint32_t)reply_data[26] << 16) | ((uint32_t)reply_data[27] << 24);
+                CHECK(rd.f == 1.0f);            /* 桩 accel[2]（g 单位） */
+                rd.u = (uint32_t)reply_data[28] | ((uint32_t)reply_data[29] << 8) |
+                       ((uint32_t)reply_data[30] << 16) | ((uint32_t)reply_data[31] << 24);
+                CHECK(rd.f == 12.5f);           /* 桩 yaw(deg) */
+                break;
+            }
+            pc_tx_pop();
+        }
+        CHECK(reply_size == 37);
+    }
 #if BOARD_ROLE != BOARD_SINGLE
     {
         uint32_t i, queued;
@@ -752,21 +1479,28 @@ void test_main(void)
         reset_yaw_fault();
         gimbal.measured_yaw = gimbal.target_yaw = 0;
         key.ch2 = 1024; key.ch3 = 1807;
+        /* 2026-12-05 测试桩修正（不是固件改动）：这一段直接写 key.ch3、循环只自增 tick，
+         * 而 gimbal_task.c 的 rc_control 自 799092c 起用 board_rc_input_valid()
+         * （input_seen && fresh(input_tick, BOARD_RC_TIMEOUT_MS=100ms)）给摇杆把关。
+         * 桩里没有任何帧到达，tick 走满 100ms 之后就被判成「无有效遥控」→ 按中位处理
+         * → target_yaw 不涨 → :1306 的「满杆 1s 转 120°」断言必红。
+         * 修正方式：每拍补一次 board_note_input()（等价真实 SBUS 帧刷新 input_tick），
+         * 只改桩的取数方式，不动任何断言期望值。 */
         for (i = 0; i < 1000; ++i)
         {
-            ++tick; previous = gimbal.target_yaw;
+            board_note_input(); ++tick; previous = gimbal.target_yaw;
             test_gimbal_rc_control(&gimbal);
             CHECK(control_abs(gimbal.target_yaw - previous) <= 0.1201f);
             gimbal.measured_yaw = gimbal.target_yaw; /* Ideal tracking, not a plant simulation. */
         }
         CHECK(control_abs(gimbal.target_yaw + 120.0f) < 0.01f); /* Full stick: 120 deg over one second. */
-        gimbal.measured_yaw += 0.2f; key.ch3 = 1022; ++tick;
+        gimbal.measured_yaw += 0.2f; key.ch3 = 1022; board_note_input(); ++tick;
         test_gimbal_rc_control(&gimbal); locked = gimbal.target_yaw;
         CHECK(locked == gimbal.measured_yaw);
         gimbal.measured_yaw += 1.0f;
         for (i = 0; i < 50; ++i)
         {
-            ++tick; key.ch3 = (i & 1u) ? 1026 : 1022;
+            board_note_input(); ++tick; key.ch3 = (i & 1u) ? 1026 : 1022;
             test_gimbal_rc_control(&gimbal);
             CHECK(gimbal.target_yaw == locked); /* Do not follow a disturbance while centered. */
         }
@@ -774,7 +1508,7 @@ void test_main(void)
         CHECK(SMC_Calculate(&yaw) < 0); /* Restoring command at the fixed hold reference. */
         reset_yaw_fault();
         gimbal.measured_yaw = gimbal.target_yaw = 0; key.ch3 = 2047;
-        ++tick; test_gimbal_rc_control(&gimbal); previous = gimbal.target_yaw;
+        board_note_input(); ++tick; test_gimbal_rc_control(&gimbal); previous = gimbal.target_yaw;
         SMC_ErrorUpdate(&yaw, gimbal.target_yaw, gimbal.measured_yaw, 0);
         for (i = 0; i < 100; ++i)
         {
@@ -782,25 +1516,28 @@ void test_main(void)
             SMC_ErrorUpdate(&yaw, gimbal.target_yaw, gimbal.measured_yaw, 0);
         }
         CHECK(gimbal.target_yaw == previous); /* Same tick cannot replay stick displacement. */
-        tick += 1000; test_gimbal_rc_control(&gimbal);
+        tick += 1000; board_note_input(); test_gimbal_rc_control(&gimbal);   /* 暂停期间帧仍在到达 */
         SMC_ErrorUpdate(&yaw, gimbal.target_yaw, gimbal.measured_yaw, 0);
         CHECK(control_abs(gimbal.target_yaw - previous) <= 0.1201f); /* Debug pause is not a one-second turn. */
         for (i = 0; i < 1000; ++i)
         {
-            ++tick; test_gimbal_rc_control(&gimbal);
+            board_note_input(); ++tick; test_gimbal_rc_control(&gimbal);
             SMC_ErrorUpdate(&yaw, gimbal.target_yaw, gimbal.measured_yaw, 0);
             CHECK(control_abs(yaw.error.tar_differential) < 120.1f);
         }
         CHECK(control_abs(gimbal.target_yaw) <= 30.001f && control_abs(gimbal.target_yaw) > 29.99f);
-        gimbal.measured_yaw = 40; ++tick; test_gimbal_rc_control(&gimbal);
+        gimbal.measured_yaw = 40; board_note_input(); ++tick; test_gimbal_rc_control(&gimbal);
         SMC_ErrorUpdate(&yaw, gimbal.target_yaw, gimbal.measured_yaw, 0);
         CHECK(control_abs(yaw.error.tar_differential) < 120.1f); /* Lead projection has no derivative spike. */
         reset_yaw_fault();
         gimbal.measured_yaw = gimbal.target_yaw = 0; key.ch3 = 0;
         tick = 0xFFFFFFF0u;
-        for (i = 0; i < 40; ++i) { ++tick; test_gimbal_rc_control(&gimbal); }
+        for (i = 0; i < 40; ++i) { board_note_input(); ++tick; test_gimbal_rc_control(&gimbal); }
         CHECK(control_abs(gimbal.target_yaw - 4.8f) < 0.001f); /* Reverse stick and clock wrap. */
         reset_yaw_fault(); tick = 1000;
+        /* 复位「遥控在线」状态：别让本段补的 board_note_input() 泄漏到后面依赖
+         * 「遥控离线」的 0x320/0x321 门控用例（:1487 起那一组）。 */
+        input_seen = 0;
     }
     {
         control_yaw_rate_observer_t observer;
@@ -909,9 +1646,11 @@ void test_main(void)
         CHECK(control_unwrap_yaw(&tracker, 179) == 179);
     }
     CHECK(control_wrap_deg(358) == -2 && control_wrap_deg(-358) == 2);
-    CHECK(control_encoder_yaw(3156, 3156, 1) == 0);
-    CHECK(control_encoder_yaw(5204, 3156, 1) == 90);
-    CHECK(control_encoder_yaw(3156, 5204, 1) == -90);
+    /* Measured alignment and left turn, plus a right turn across ECD 0. */
+    CHECK(control_encoder_yaw(0x0094, CHASSIS_YAW_ZERO_ECD, CHASSIS_YAW_ECD_SIGN) == 0);
+    CHECK(control_abs(control_encoder_yaw(0x0883, CHASSIS_YAW_ZERO_ECD, CHASSIS_YAW_ECD_SIGN)
+                      - 89.25293f) < 0.001f);
+    CHECK(control_encoder_yaw(6292, CHASSIS_YAW_ZERO_ECD, CHASSIS_YAW_ECD_SIGN) == -90);
     CHECK(control_encoder_yaw(2, 8190, 1) < 1.0f && control_encoder_yaw(2, 8190, 1) > 0);
     CHECK(!board_motion_enabled());
     receiver_frame(364, 1024); CHECK(rc_ctrl.rc.ch[6] == 0 && key.sw == 0);
@@ -919,11 +1658,18 @@ void test_main(void)
     receiver_frame(240, 1811); CHECK(rc_ctrl.rc.ch[6] == -1 && key.sw == 1 && rc_ctrl.rc.ch[8] == 1);
 #if BOARD_ROLE == BOARD_UPPER
     CHECK(board_motion_enabled());
-    CAN_cmd_pitch(500); CHECK(last_bus == &hcan1 && last_id == 0x1FE && get16(last_data + 2) == 500);
+    CAN_cmd_pitch(500);
+    CHECK(last_bus == &hcan1 && last_id == 0x1FE);
+    CHECK(get16(last_data) == 0 && get16(last_data + 2) == 0 &&
+          get16(last_data + 4) == 500 && get16(last_data + 6) == 0);
+    feedback(&hcan1, 0x207, -321);
+    feedback(&hcan1, 0x206, 123);
+    CHECK(get_pitch_gimbal_motor_measure_point()->speed_rpm == -321);
+    CHECK(board_diag.motor_can1_rx_count[6] == 1 && board_diag.motor_can1_rx_count[5] == 0);
     CAN_cmd_shoot(-100, 200, 700); CHECK(last_id == 0x200 && get16(last_data + 4) == 700);
     count = tx_count; CAN_cmd_chassis(1, 2, 3, 4); CAN_cmd_yaw(-500); CHECK(tx_count == count);
     key.ch0 = 1354; key.ch1 = 800; key.sw = 1; key.pause = 1; key.btn_l = 1;
-    key.key_w = 1; key.key_a = 1; key.key_shift = 1; key.key_f = 1; calibrate.flag = 1;
+    calibrate.flag = 1;
     test_can1.ESR = 0x12340000u; hcan1.ErrorCode = 0x10u;
     board_link_poll(); CHECK(board_armed == 1);
     CHECK(board_diag.poll_count == 1 && board_diag.chassis_tx_queued_count == 1);
@@ -931,17 +1677,38 @@ void test_main(void)
     test_can1.ESR = 0; hcan1.ErrorCode = 0;
     CHECK(input_tx_count == 1 && yaw_tx_count == 1);
     CHECK(get16(sent_input) == 1354 && get16(sent_input + 2) == 800);
-    CHECK(((uint16_t)get16(sent_input + 4) & 0x0FFFu) == 0x0F5Du);
+    /* SwA 已改上板巡逻开关、ch9 已改急停：sw(bit0)/btn_l(bit3) 不再下传，
+     * 组帧时强制为 0（见 board_link.c 的 flags 注释）。
+     * bit4~9（键鼠 WASD/Shift/F）已删除：恒发 0，帧布局与协议版本不变。 */
+    CHECK(((uint16_t)get16(sent_input + 4) & 0x0FFFu) == 0x0C04u);
     CHECK(get16(sent_yaw) == -500 && sent_yaw[2] == 1);
     tick = 1001; board_link_poll(); CHECK(input_tx_count == 1 && yaw_tx_count == 1);
     tick = 1002; board_link_poll(); CHECK(input_tx_count == 1 && yaw_tx_count == 2);
     tick = 1010; board_link_poll(); CHECK(input_tx_count == 2);
     tick = 1022; board_link_poll(); CHECK(sent_yaw[2] == 0 && board_motion_enabled());
+    /* SwD 急停必须同时切断云台：底盘的 0x320 使能位早已清零，
+     * 但云台走独立的 0x321，之前漏了 rc_estop 这个与条件，
+     * 结果急停时 yaw 仍以约 1100 的指令堵转（实测 0rpm、约 1.1A）发热。
+     * 2026-11-28 补：急停现在把整条使能通路一起拉低 —— 遥控在线时
+     * board_motion_enabled() 也必须为 0（board_rc_estop_active() 门控），
+     * 否则授权（CMD09）态下 0x320 bit11 仍会是 1，车不停。 */
+    rc_estop = 1u; key.sw_estop = 1u;   /* 桩修正：12-02 起 rc_estop 每 2ms 由 key.sw_estop 刷新，只写 rc_estop 是空操作 */
+    CAN_cmd_yaw(-500);  /* 刷新 yaw 缓存，本次只看急停门控 */
+    /* 1022 那拍刚发过 0x320，按 10ms 周期推到 1032 才到期；
+     * 否则断言读到的是上一帧（那时还没按急停）的使能位。 */
+    tick = 1022 + BOARD_CHASSIS_INPUT_PERIOD_MS;
+    board_link_poll();
+    CHECK(sent_yaw[2] == 0 && !board_motion_enabled());
+    CHECK(((uint16_t)get16(sent_input + 4) & 0x0800u) == 0);
+    rc_estop = 0u; key.sw_estop = 0u;
+    CAN_cmd_yaw(-500);
+    tick += BOARD_YAW_PERIOD_MS;
+    board_link_poll(); CHECK(sent_yaw[2] == 1);
     feedback(&hcan1, BOARD_YAW_FEEDBACK_ID, 789);
     CHECK(get_yaw_gimbal_motor_measure_point()->speed_rpm == 789);
     feedback(&hcan1, 0x201, -123); CHECK(get_friction_motor_measure_point(0)->speed_rpm == -123);
     tick = 1101; CHECK(!board_motion_enabled());
-    CAN_cmd_pitch(500); CHECK(get16(last_data + 2) == 0);
+    CAN_cmd_pitch(500); CHECK(get16(last_data + 4) == 0);
     CAN_cmd_shoot(100, 200, 700); CHECK(get16(last_data + 4) == 0);
     board_link_poll(); CHECK(!((uint16_t)get16(sent_input + 4) & 0x0800u));
     count = board_tx_fail_count; mailbox_free = 0;
@@ -1022,12 +1789,149 @@ void test_main(void)
         CHECK(expire_can1_tx_locked() && board_diag.can1_tx_expired_count == expired);
         test_mailbox_consumes = 0; tick = 2010;
     }
+    /* —— CMD09 授权只豁免「遥控器缺席」，不豁免「人按下 SwD 急停」 ——
+     * 2026-11-28 实测缺陷：授权态下把 SwD 拨到急停位，车不停。
+     * 四组组合逐字节钉死：board_motion_enabled() 必须与 0x320 帧 flags
+     * bit11（enabled）同口径 —— bit11 才是下板真正看到的使能位。
+     * 判「遥控在线」的唯一依据是 input_tick 新鲜度（BOARD_RC_TIMEOUT_MS），
+     * 与 board_link_poll() 内部使用同一个口径。 */
+    {
+        static const uint8_t autonomy_on[]  = {0xAA, 0x55, 9, 1, 1, 0x0B};
+        static const uint8_t autonomy_off[] = {0xAA, 0x55, 9, 1, 0, 0x0A};
+        uint32_t sent_inputs;
+
+        CHECK(!pc_stop_active());              /* CMD04 锁存未介入本组用例 */
+        tick = 3000;
+        board_note_input();                    /* 遥控在线：input_tick = 3000 */
+        usbreceive(autonomy_on, sizeof(autonomy_on));
+        CHECK(board_autonomy_enabled() == 1);
+
+        /* 1) 授权=1 + 遥控在线 + key.sw_estop=1 → 必须禁能，0x320 bit11=0。
+         *    授权豁免的是"遥控器缺席"，不是"人按了急停"。 */
+        rc_estop = 1u; key.sw_estop = 1u;
+        CHECK(!board_motion_enabled());
+        sent_inputs = input_tx_count;
+        board_link_poll();                     /* tick 3000，0x320 到期 */
+        CHECK(input_tx_count == sent_inputs + 1u);
+        CHECK(((uint16_t)get16(sent_input + 4) & 0x0800u) == 0);
+        CHECK(!board_armed);                   /* 诊断量与帧使能位同源 */
+
+        /* 2) 授权=1 + 遥控在线 + sw_estop=0 → 使能，0x320 bit11=1。 */
+        rc_estop = 0u; key.sw_estop = 0u;
+        board_note_input();                    /* 遥控持续在线 */
+        CHECK(board_motion_enabled());
+        sent_inputs = input_tx_count;
+        tick += BOARD_CHASSIS_INPUT_PERIOD_MS;
+        board_link_poll();
+        CHECK(input_tx_count == sent_inputs + 1u);
+        CHECK(((uint16_t)get16(sent_input + 4) & 0x0800u) != 0);
+
+        /* 3) 授权=1 + 遥控离线（input_tick 过期 > BOARD_RC_TIMEOUT_MS）
+         *    + sw_estop 残留 1 → 在线时急停仍要生效；一旦离线，残留值
+         *    必须由 board_link_poll() 清掉，保住"不开遥控器也能跑"。 */
+        rc_estop = 1u; key.sw_estop = 1u;
+        CHECK(!board_motion_enabled());        /* 此刻仍在超时窗口内 */
+        tick += BOARD_RC_TIMEOUT_MS + 1u;      /* 越过遥控超时窗口 */
+        CHECK(board_motion_enabled());         /* 授权对"遥控缺席"生效 */
+        sent_inputs = input_tx_count;
+        board_link_poll();                     /* 0x320 到期，走离线清除分支 */
+        CHECK(input_tx_count == sent_inputs + 1u);
+        CHECK(key.sw_estop == 0u);             /* 残留急停被清 */
+        CHECK(board_motion_enabled());
+        CHECK(((uint16_t)get16(sent_input + 4) & 0x0800u) != 0);
+
+        /* 4) 授权=0：原有行为不变，SwD 急停仍然禁用底盘（bit11=0）。 */
+        usbreceive(autonomy_off, sizeof(autonomy_off));
+        CHECK(board_autonomy_enabled() == 0);
+        rc_estop = 1u; key.sw_estop = 1u;
+        board_note_input();                    /* 遥控在线 */
+        sent_inputs = input_tx_count;
+        tick += BOARD_CHASSIS_INPUT_PERIOD_MS;
+        board_link_poll();
+        CHECK(input_tx_count == sent_inputs + 1u);
+        CHECK(((uint16_t)get16(sent_input + 4) & 0x0800u) == 0);
+        /* 解除急停后恢复使能：不要为了修急停把正常通路一起锁死。 */
+        rc_estop = 0u; key.sw_estop = 0u;
+        CHECK(board_motion_enabled());
+    }
+    /* —— 2026-12-18 CMD 0x0B：RC 避障守护（遥控平移闸）——
+     * 现场需求：遥控开进新区域时，雷达/地图判定"行驶方向有障碍"→ 只拦遥控平移，
+     * 允许云台/自转；守护超时或上位机不在自动退回纯遥控；PC 速度注入不受影响。 */
+    {
+        static const uint8_t guard_on[]  = {0xAA, 0x55, 11, 1, 1, 0x0D};
+        static const uint8_t guard_off[] = {0xAA, 0x55, 11, 1, 0, 0x0C};
+        static const uint8_t guard_bad[] = {0xAA, 0x55, 11, 1, 2, 0x0E};
+        uint8_t *reply_data; uint16_t reply_size, guard = 0;
+        uint32_t before;
+        uint16_t saved_ch0 = key.ch0, saved_ch1 = key.ch1;
+
+        tick = 20000;
+        rc_estop = 0u; key.sw_estop = 0u;
+        key.ch0 = 1024; key.ch1 = 1354;         /* 右摇杆推前：ch1=前进轴 */
+        board_note_input();                      /* 遥控在线 */
+        /* 1) 未下守护：摇杆原值直通 0x320 */
+        before = input_tx_count;
+        tick += BOARD_CHASSIS_INPUT_PERIOD_MS; board_link_poll();
+        CHECK(input_tx_count == before + 1u);
+        CHECK(get16(sent_input) == 1024 && get16(sent_input + 2) == 1354);
+
+        /* 2) 守护 block=1：应答回传摇杆通道 + 有效/生效标志，0x320 平移通道钳回中位 */
+        usbreceive(guard_on, sizeof(guard_on));
+        CHECK(board_rc_guard_active() == 1u);
+        reply_size = 0;
+        while (guard++ < 16 && pc_tx_peek(&reply_data, &reply_size))
+        {
+            if (reply_size >= 5 && reply_data[2] == 11) break;
+            pc_tx_pop();
+        }
+        CHECK(reply_size == 10);                 /* 5B DATA + 5B 开销 */
+        CHECK(reply_data[3] == 5);
+        CHECK(reply_data[4] == (uint8_t)(1024 & 0xFF) && reply_data[5] == (uint8_t)(1024 >> 8));
+        CHECK(reply_data[6] == (uint8_t)(1354 & 0xFF) && reply_data[7] == (uint8_t)(1354 >> 8));
+        CHECK(reply_data[8] == 0x03);            /* bit0 遥控有效 + bit1 守护生效 */
+        before = input_tx_count;
+        tick += BOARD_CHASSIS_INPUT_PERIOD_MS; board_link_poll();
+        CHECK(input_tx_count == before + 1u);
+        CHECK(get16(sent_input) == 1024 && get16(sent_input + 2) == 1024);
+        CHECK(((uint16_t)get16(sent_input + 4) & 0x0800u) != 0);   /* 使能位不变 */
+
+        /* 3) 非法值不改现值；守护保持 */
+        usbreceive(guard_bad, sizeof(guard_bad));
+        CHECK(board_rc_guard_active() == 1u);
+
+        /* 4) 守护超时（250ms 没新帧）自动失效 → 摇杆恢复直通 */
+        tick += PC_RC_GUARD_TIMEOUT_MS + 1u;
+        board_note_input();
+        CHECK(board_rc_guard_active() == 0u);
+        before = input_tx_count;
+        tick += BOARD_CHASSIS_INPUT_PERIOD_MS; board_link_poll();
+        CHECK(input_tx_count == before + 1u);
+        CHECK(get16(sent_input + 2) == 1354);
+
+        /* 5) 守护生效时 PC 速度注入不受影响（摇杆中位时自主导航照常注入） */
+        key.ch0 = 1024; key.ch1 = 1024; board_note_input();
+        board_set_pc_velocity(0.20f, 0.0f, 0.0f);
+        usbreceive(guard_on, sizeof(guard_on));
+        CHECK(board_rc_guard_active() == 1u);
+        before = input_tx_count;
+        tick += BOARD_CHASSIS_INPUT_PERIOD_MS; board_link_poll();
+        CHECK(input_tx_count == before + 1u);
+        CHECK(((uint16_t)get16(sent_input + 4) & 0x0010u) != 0);   /* bit4 PC 速度注入 */
+        CHECK(get16(sent_input + 2) > 1024 + 20);                  /* 前进速度已注入 */
+        usbreceive(guard_off, sizeof(guard_off));
+        CHECK(board_rc_guard_active() == 0u);
+        key.ch0 = saved_ch0; key.ch1 = saved_ch1;
+    }
+
     tick = 3000; key.sw = 1; key.ch2 = key.ch3 = 1024;
-    key.mouse_x = key.mouse_y = 0; key.mouse_btn_r = 0;
     calibrate.flag = 0; mahony.YAW = 179; mahony.PITCH = 0;
     mahony.g_smc[0] = mahony.g_smc[1] = mahony.g_smc[2] = 0;
-    key.sw = 0; rc_ctrl.rc.ch[8] = 0;
-    board_note_input(); test_shooter_loop = 1;
+    key.sw = 0; rc_ctrl.rc.ch[8] = 0; key.sw_friction = 0;
+    /* 拨弹场景前清零三路电机反馈，保证摩擦轮/拨弹从静止起动、且无发弹热量注入 */
+    feedback(&hcan1, 0x201, 0); feedback(&hcan1, 0x202, 0); feedback(&hcan1, 0x203, 0);
+    /* 先跑拨弹堵转反转退弹场景（test_jam_loop 驱动），结束后由钩子链回常规 shooter 场景 */
+    key.sw_friction = 1;
+    board_note_input(); test_jam_loop = 1;
     SHOOTER_TASK(0);
 #elif BOARD_ROLE == BOARD_LOWER
     CHECK(!board_motion_enabled());
@@ -1047,13 +1951,17 @@ void test_main(void)
         CHECK(board_diag.chassis_frame_count == 3 && board_diag.chassis_rx_version == 2);
         CHECK(board_diag.chassis_reject_reason == BOARD_CHASSIS_BAD_VERSION && !board_motion_enabled());
     }
-    input_frame(1, 0x0F5D, 0); CHECK(board_motion_enabled() && !board_yaw_enabled());
+    input_frame(1, 0x0FCD, 0); CHECK(board_motion_enabled() && !board_yaw_enabled());
     CHECK(board_diag.chassis_reject_reason == BOARD_CHASSIS_ACCEPTED && board_diag.chassis_rx_version == 3);
     CHECK(board_prepare_chassis_input());
     CHECK(lower_diag.input_reason == 0 && lower_diag.input_age_ms == 0);
     CHECK(lower_diag.ch0 == 1354 && lower_diag.ch1 == 1024 && lower_diag.mode == 1);
     CHECK(key.ch0 == 1354 && key.ch1 == 1024 && key.sw == 1 && key.pause == 1 && key.btn_l == 1);
-    CHECK(key.key_w == 1 && key.key_s == 0 && key.key_a == 1 && key.key_d == 0 && key.key_shift == 1 && key.key_f == 1);
+    /* bit6~9（原键鼠位）在输入帧里置 1（0x0FCD），但键鼠模式已删除：
+     * 保留位被忽略。bit4/5 已改作 PC 速度标记与坐标系，这里保持 0，
+     * 表示这批通道值来自真实遥控摇杆（云台系）。 */
+    CHECK(key.pc_vel == 0);
+    CHECK(key.pc_vel_gimbal == 0);
     CHECK(board_take_chassis_reset()); CHECK(!board_take_chassis_reset());
     CAN_cmd_chassis(100, -200, 300, -400);
     CHECK(last_bus == &hcan2 && last_id == 0x200 && get16(last_data + 6) == -400);
@@ -1178,17 +2086,108 @@ void test_main(void)
             CHECK(control_abs(chassis_motion.chassis_target_vy - expected_y[direction]) < 0.0001f);
             /* Forward kinematics recovers translation and spin simultaneously. */
             turn = WHEEL_RADIUS / GEAR_RATIO;
-            wx = turn * (chassis_motion.wheel_target_omega[0] + chassis_motion.wheel_target_omega[1] -
-                         chassis_motion.wheel_target_omega[2] - chassis_motion.wheel_target_omega[3]) / (4 * 0.707f);
-            wy = turn * (-chassis_motion.wheel_target_omega[0] + chassis_motion.wheel_target_omega[1] +
-                         chassis_motion.wheel_target_omega[2] - chassis_motion.wheel_target_omega[3]) / (4 * 0.707f);
-            wr = -turn * (chassis_motion.wheel_target_omega[0] + chassis_motion.wheel_target_omega[1] +
-                          chassis_motion.wheel_target_omega[2] + chassis_motion.wheel_target_omega[3]) / (4 * WHEEL_TO_CORE_DISTANCE);
+            /* Reconstruct motion in CAN ID order, independent of the slot order. */
+            {
+                float hw[4];
+                uint8_t i;
+                for (i = 0; i < 4; ++i)
+                    hw[chassis_wheel_map[i]] = chassis_motion.wheel_target_omega[i] * chassis_wheel_sign[i];
+                wx = turn * (hw[0] - hw[1] - hw[2] + hw[3]) / (4 * 0.707f);
+                wy = turn * (hw[0] + hw[1] - hw[2] - hw[3]) / (4 * 0.707f);
+                wr = -turn * (hw[0] + hw[1] + hw[2] + hw[3]) / (4 * WHEEL_TO_CORE_DISTANCE);
+            }
             CHECK(control_abs(wx - expected_x[direction]) < 0.0001f);
             CHECK(control_abs(wy - expected_y[direction]) < 0.0001f);
             CHECK(control_abs(wr - 2.0f * PI) < 0.0001f);
         }
         gimbal_vx_applied = gimbal_vy_applied = chassis_omega_applied = 0;
+    }
+    /* CMD08：速度坐标系 0=车体系（默认）/1=云台系。非法模式号不改变现值，
+     * 且该设置不随 CMD05 的 200ms 超时被清掉。 */
+    {
+        static const uint8_t gimbal_frame[] = {0xAA, 0x55, 8, 1, 1, 0x0A};
+        static const uint8_t bad_frame[]    = {0xAA, 0x55, 8, 1, 2, 0x0B};
+        static const uint8_t body_frame[]   = {0xAA, 0x55, 8, 1, 0, 0x09};
+        CHECK(pc_get_velocity_frame() == PC_VEL_FRAME_BODY);
+        usbreceive(gimbal_frame, sizeof(gimbal_frame));
+        CHECK(pc_get_velocity_frame() == PC_VEL_FRAME_GIMBAL);
+        usbreceive(bad_frame, sizeof(bad_frame));
+        CHECK(pc_get_velocity_frame() == PC_VEL_FRAME_GIMBAL);
+        usbreceive(body_frame, sizeof(body_frame));
+        CHECK(pc_get_velocity_frame() == PC_VEL_FRAME_BODY);
+    }
+    /* PC 速度 bit4=1 / bit5=0（车体系）：云台角再大，平移指令也不能被带偏。 */
+    {
+        uint8_t direction;
+        float angles[4] = {0, 90, -90, 180};
+        key.pc_vel = 1;
+        key.pc_vel_gimbal = 0;
+        chassis_motion.gimbal_target_vx = 0.5f;
+        chassis_motion.gimbal_target_vy = -0.2f;
+        gimbal_vx_applied = 0.5f; gimbal_vy_applied = -0.2f;
+        for (direction = 0; direction < 4; ++direction)
+        {
+            chassis_motion.chassis_target_omega = 0;
+            gimbal_coordinate_resolution(angles[direction], &chassis_motion);
+            CHECK(control_abs(chassis_motion.chassis_target_vx - 0.5f) < 0.0001f);
+            CHECK(control_abs(chassis_motion.chassis_target_vy + 0.2f) < 0.0001f);
+        }
+        key.pc_vel = 0;
+        gimbal_vx_applied = gimbal_vy_applied = chassis_omega_applied = 0;
+    }
+    /* PC 速度 bit4=1 / bit5=1（云台系）：必须等于 R(theta) 旋转结果，
+     * 与遥控摇杆路径完全一致。 */
+    {
+        uint8_t direction;
+        float angles[4] = {0, 90, -90, 180};
+        float expected_x[4] = {0.5f, 0.2f, -0.2f, -0.5f};
+        float expected_y[4] = {-0.2f, 0.5f, -0.5f, 0.2f};
+        key.pc_vel = 1;
+        key.pc_vel_gimbal = 1;
+        chassis_motion.gimbal_target_vx = 0.5f;
+        chassis_motion.gimbal_target_vy = -0.2f;
+        gimbal_vx_applied = 0.5f; gimbal_vy_applied = -0.2f;
+        for (direction = 0; direction < 4; ++direction)
+        {
+            chassis_motion.chassis_target_omega = 0;
+            gimbal_coordinate_resolution(angles[direction], &chassis_motion);
+            CHECK(control_abs(chassis_motion.chassis_target_vx - expected_x[direction]) < 0.0001f);
+            CHECK(control_abs(chassis_motion.chassis_target_vy - expected_y[direction]) < 0.0001f);
+        }
+        key.pc_vel = key.pc_vel_gimbal = 0;
+        gimbal_vx_applied = gimbal_vy_applied = chassis_omega_applied = 0;
+    }
+    /* LOWER: manual neutral must shorten the stop ramp without changing
+     * the direction of travel, crossing zero, or accelerating faster. */
+    {
+        uint16_t steps;
+        const float normal = CHASSIS_LINEAR_ACCEL_MPS2 * 0.001f;
+        const float brake = CHASSIS_RC_STOP_DECEL_MPS2 * 0.001f;
+        CHECK(brake > normal);
+        key.pc_vel = 0;
+        chassis_motion.chassis_target_omega = 0;
+        chassis_motion.gimbal_target_vx = chassis_motion.gimbal_target_vy = 0;
+        gimbal_vx_applied = 0.6f; gimbal_vy_applied = -0.3f;
+        gimbal_coordinate_resolution(0, &chassis_motion);
+        CHECK(control_abs(gimbal_vx_applied - (0.6f - brake)) < 0.00001f);
+        CHECK(control_abs(gimbal_vy_applied + 0.5f * gimbal_vx_applied) < 0.00001f);
+        for (steps = 1; steps < 500 && gimbal_vx_applied > 0; ++steps)
+            gimbal_coordinate_resolution(0, &chassis_motion);
+        CHECK(steps >= 199 && steps <= 201);
+        CHECK(gimbal_vx_applied == 0 && gimbal_vy_applied == 0);
+        chassis_motion.gimbal_target_vx = -0.4f;
+        gimbal_coordinate_resolution(0, &chassis_motion);
+        CHECK(control_abs(gimbal_vx_applied + normal) < 0.00001f);
+        chassis_motion.gimbal_target_vx = 0;
+        gimbal_vx_applied = -0.2f; key.pc_vel = 1;
+        gimbal_coordinate_resolution(0, &chassis_motion);
+        CHECK(control_abs(gimbal_vx_applied + 0.2f - normal) < 0.00001f);
+        key.pc_vel = 0;
+        chassis_motion.chassis_target_omega = CHASSIS_SPIN_OMEGA_RPS;
+        gimbal_coordinate_resolution(0, &chassis_motion);
+        CHECK(control_abs(gimbal_vx_applied + 0.2f - 2.0f * normal) < 0.00001f);
+        gimbal_vx_applied = gimbal_vy_applied = chassis_omega_applied = 0;
+        chassis_motion.chassis_target_omega = 0;
     }
     /* Execute the actual unchanged-gain chassis PID with local CAN2 updates. */
     {
@@ -1223,12 +2222,60 @@ void test_main(void)
     local_input_loss_start = lower_diag.input_loss_count;
     CHASSIS_TASK(0);
 #else
-    CAN_cmd_pitch(500); CHECK(last_bus == &hcan1 && get16(last_data + 2) == 500);
+    CAN_cmd_pitch(500);
+    CHECK(last_bus == &hcan1 && last_id == 0x1FE);
+    CHECK(get16(last_data) == 0 && get16(last_data + 2) == 0 &&
+          get16(last_data + 4) == 500 && get16(last_data + 6) == 0);
+    feedback(&hcan1, 0x207, -321);
+    feedback(&hcan1, 0x206, 123);
+    CHECK(get_pitch_gimbal_motor_measure_point()->speed_rpm == -321);
     CAN_cmd_shoot(-100, 200, 700); CHECK(last_bus == &hcan1 && get16(last_data + 4) == 700);
     CAN_cmd_chassis(1, 2, 3, 4); CHECK(last_bus == &hcan2 && get16(last_data + 6) == 4);
     CAN_cmd_yaw(500); CHECK(last_bus == &hcan2 && get16(last_data) == 500);
     feedback(&hcan1, 0x203, -123); CHECK(get_trigger_motor_measure_point()->speed_rpm == -123);
     feedback(&hcan2, 0x201, 456); CHECK(get_chassis_motor_measure_point(0)->speed_rpm == 456);
+#endif
+    #if BOARD_ROLE == BOARD_UPPER
+    /* —— 2026-11-28 回归：授权态下 SwD 急停必须仍然有效 ——
+     * 现场症状：授权后 key.sw_estop 每帧被清零、enabled 也不看 rc_estop，
+     * 车边唯一的物理急停整条失效。放在 test_main 末尾，避免扰动前面的状态机用例。 */
+    {
+        static const uint8_t aut_on[]  = {0xAA, 0x55, 9, 1, 1, 0x0B};
+        static const uint8_t aut_off[] = {0xAA, 0x55, 9, 1, 0, 0x0A};
+        uint32_t before;
+        tick = 9000;
+        usbreceive(aut_on, sizeof(aut_on));
+        CHECK(board_autonomy_enabled() == 1);
+        board_note_input();                      /* 遥控在线：input_tick 新鲜 */
+        key.sw_estop = 1u; rc_estop = 1u;        /* SwD 拨到急停（ch9>0 → 两者同源） */
+        CHECK(board_rc_estop_active() == 1u);
+        CHECK(!board_motion_enabled());          /* 急停优先于授权 */
+        before = input_tx_count;
+        tick += BOARD_CHASSIS_INPUT_PERIOD_MS;
+        board_link_poll();
+        CHECK(input_tx_count != before);         /* 这一拍必须真的发出 0x320 */
+        CHECK(((get16(sent_input + 4) >> 11) & 1u) == 0);   /* enabled=0 下发 */
+
+        key.sw_estop = 0u; rc_estop = 0u;        /* 松开急停 */
+        CHECK(board_rc_estop_active() == 0u);
+        CHECK(board_motion_enabled());
+        before = input_tx_count;
+        tick += BOARD_CHASSIS_INPUT_PERIOD_MS;
+        board_link_poll();
+        CHECK(input_tx_count != before);
+        CHECK(((get16(sent_input + 4) >> 11) & 1u) == 1);   /* enabled=1 恢复 */
+
+        /* 遥控离线：陈旧的 sw_estop 必须被清，否则「不开遥控器车不动」复现 */
+        key.sw_estop = 1u; rc_estop = 1u;
+        tick += BOARD_RC_TIMEOUT_MS + 10u;
+        board_link_poll();
+        CHECK(key.sw_estop == 0u);
+        CHECK(board_rc_estop_active() == 0u);
+        CHECK(board_motion_enabled());           /* 授权态照跑 */
+
+        usbreceive(aut_off, sizeof(aut_off));
+        key.sw_estop = 0u; rc_estop = 0u;
+    }
 #endif
     test_done();
 }

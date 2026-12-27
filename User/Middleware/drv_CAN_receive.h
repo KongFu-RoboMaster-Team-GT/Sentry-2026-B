@@ -24,7 +24,7 @@ typedef enum
     CAN_3508_M4_ID = 0x204,
 
     CAN_YAW_MOTOR_ID = 0x205,
-    CAN_PIT_MOTOR_ID = 0x206,
+    CAN_PIT_MOTOR_ID = 0x207,
     CAN_TRIGGER_MOTOR_ID = 0x203,
     CAN_GIMBAL_ALL_ID = 0x1FE,
 	
@@ -44,14 +44,7 @@ typedef struct
 } motor_measure_t __attribute__((aligned(4)));
 
 
-/**
-  * @brief          send control current of motor (0x205, 0x206, 0x207, 0x208)
-  * @param[in]      yaw: (0x205) 6020 motor control current, range [-30000,30000] 
-  * @param[in]      pitch: (0x206) 6020 motor control current, range [-30000,30000]
-  * @param[in]      shoot: (0x207) 2006 motor control current, range [-10000,10000]
-  * @param[in]      rev: (0x208) reserve motor control current
-  * @retval         none
-  */
+/* CAN1 GM6020 ID 3: feedback 0x207, current in 0x1FE bytes 4 and 5. */
 extern void CAN_cmd_pitch(int16_t pitch);
 
 extern void CAN_cmd_yaw(int16_t yaw);
@@ -104,6 +97,4 @@ extern const motor_measure_t *get_trigger_motor_measure_point(void);
 extern const motor_measure_t *get_chassis_motor_measure_point(uint8_t i);
 
 extern const motor_measure_t *get_friction_motor_measure_point(uint8_t i);
-
-extern const motor_measure_t *get_barrel_motor_measure_point(void);
 #endif

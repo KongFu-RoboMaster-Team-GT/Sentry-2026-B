@@ -7,19 +7,18 @@
 extern CAN_HandleTypeDef hcan1;
 extern CAN_HandleTypeDef hcan2;
 // motor data read
+/* 电机回传帧是 16 位小端有符号量；这里统一按 int16_t 解析，
+ * 避免先转 uint16_t 再隐式回绕（实现定义行为）。 */
 #define get_motor_measure(ptr, data)                               \
   {                                                                \
     (ptr)->last_ecd = (ptr)->ecd;                                  \
-    (ptr)->ecd = (uint16_t)((data)[0] << 8 | (data)[1]);           \
-    (ptr)->speed_rpm = (uint16_t)((data)[2] << 8 | (data)[3]);     \
-    (ptr)->given_current = (uint16_t)((data)[4] << 8 | (data)[5]); \
+    (ptr)->ecd = (uint16_t)((uint16_t)(data)[0] << 8 | (data)[1]);  \
+    (ptr)->speed_rpm = (int16_t)((uint16_t)(data)[2] << 8 | (data)[3]); \
+    (ptr)->given_current = (int16_t)((uint16_t)(data)[4] << 8 | (data)[5]); \
     (ptr)->temperate = (data)[6];                                  \
   }
-/*
-motor data,  0:chassis motor1 3508;1:chassis motor3 3508;2:chassis motor3 3508;3:chassis motor4 3508;
-4:yaw gimbal motor 6020;5:pitch gimbal motor 6020;6:trigger motor 2006;
-*/
-// static motor_measure_t motor_chassis[7];
+/* Index = feedback ID - 0x201. CAN1: friction 0/1, trigger 2, pitch 6.
+ * CAN2: chassis 0..3, yaw 4. */
 static motor_measure_t motor_chassis_can1[7];
 static motor_measure_t motor_chassis_can2[7];
 
@@ -72,9 +71,9 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan)
 		  case CAN_PIT_MOTOR_ID:
 		  case CAN_TRIGGER_MOTOR_ID:
 		  {
-			static uint8_t i = 0;
+			uint8_t i;
 			// get motor id
-			i = rx_header_can1.StdId - CAN_3508_M1_ID;
+			i = (uint8_t)(rx_header_can1.StdId - CAN_3508_M1_ID);
 			get_motor_measure(&motor_chassis_can1[i], rx_data_can1);
 #if BOARD_ROLE == BOARD_UPPER
             board_diag.motor_can1_last_tick_ms[i] = HAL_GetTick();
@@ -108,9 +107,9 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan)
 		  case CAN_3508_M4_ID:
 		  case CAN_YAW_MOTOR_ID:
 		  {
-			static uint8_t i = 0;
+			uint8_t i;
 			// get motor id
-			i = rx_header_can2.StdId - CAN_3508_M1_ID;
+			i = (uint8_t)(rx_header_can2.StdId - CAN_3508_M1_ID);
 			get_motor_measure(&motor_chassis_can2[i], rx_data_can2);
 #if BOARD_ROLE == BOARD_LOWER
             board_capture_feedback(i, rx_data_can2);
@@ -125,15 +124,7 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan)
   }
 }
 
-/**
- * @brief          send control current of motor (0x205, 0x206, 0x207, 0x208)
- * @param[in]      yaw: (0x205) 6020 motor control current, range [-16384,16384]
- * @param[in]      pitch: (0x206) 6020 motor control current, range [-16384,16384]
- * @param[in]      shoot: (0x207) 2006 motor control current, range [-10000,10000]
- * @param[in]      rev: (0x208) reserve motor control current
- * @retval         none
- */
-
+/* CAN1 GM6020 ID 3: feedback 0x207, current in 0x1FE bytes 4 and 5. */
 void CAN_cmd_pitch(int16_t pitch)
 {
 #if BOARD_ROLE == BOARD_SINGLE
@@ -142,12 +133,12 @@ void CAN_cmd_pitch(int16_t pitch)
   gimbal_tx_message.IDE = CAN_ID_STD;
   gimbal_tx_message.RTR = CAN_RTR_DATA;
   gimbal_tx_message.DLC = 0x08;
-  pitch_can_send_data[2] = (pitch >> 8);
-  pitch_can_send_data[3] = pitch;
+  pitch_can_send_data[4] = (uint8_t)((uint16_t)pitch >> 8);
+  pitch_can_send_data[5] = (uint8_t)pitch;
   HAL_CAN_AddTxMessage(&GIMBAL_PITCH_CAN, &gimbal_tx_message, pitch_can_send_data, &send_mail_box);
 #elif BOARD_ROLE == BOARD_UPPER
   if (!board_motion_enabled()) pitch = 0;
-  board_send_motor(&GIMBAL_PITCH_CAN, CAN_GIMBAL_ALL_ID, 0, pitch, 0, 0);
+  board_send_motor(&GIMBAL_PITCH_CAN, CAN_GIMBAL_ALL_ID, 0, 0, pitch, 0);
 #endif
 }
 
@@ -279,7 +270,7 @@ const motor_measure_t *get_yaw_gimbal_motor_measure_point(void)
  */
 const motor_measure_t *get_pitch_gimbal_motor_measure_point(void)
 {
-  return &motor_chassis_can1[5];
+  return &motor_chassis_can1[CAN_PIT_MOTOR_ID - CAN_3508_M1_ID];
 }
 
 /**

@@ -16,7 +16,7 @@
 
 ## 最短现场操作
 
-本版只需更新`firmware/LOWER.hex`。下板Watch添加并展开`lower_diag`，确认`diagnostic_version=1`。上板无需为此版本更新。
+本版只需更新`firmware/LOWER.hex`。下板Watch添加并展开`lower_diag`，确认`diagnostic_version=3`（2 起新增功率限制诊断字段；3 起`power_clamp_hit_count`为裁判功率上限被钳位命中的每 ms 累加计数，持续性增长说明裁判上报值被 300W 宏钳住）。上板无需为此版本更新。
 
 两板均保持Run，摩擦轮/跟随/陀螺关闭，底盘先架空。先记录下面字段的基线，再保持固定前推约5秒，观察顿挫期间哪些计数增长；松杆后继续在Run状态读取。不要在试验中暂停上板或下板，否则会人为制造断流/调度间断。
 

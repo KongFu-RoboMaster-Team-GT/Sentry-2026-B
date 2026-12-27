@@ -2,7 +2,7 @@ param([string]$Keil = 'C:\Keil_v5\UV4\UV4.exe')
 $ErrorActionPreference = 'Stop'
 $repoDir = Split-Path -Parent $PSScriptRoot
 $projectPath = Join-Path $repoDir 'MDK-ARM\dual_board.uvprojx'
-if (!(Test-Path -LiteralPath $projectPath)) { & (Join-Path $PSScriptRoot 'prepare_dual_board.ps1') }
+if (!(Test-Path -LiteralPath $projectPath)) { throw "缺少工程文件：$projectPath" }
 foreach ($role in @('UPPER', 'LOWER')) {
     $logPath = Join-Path $repoDir "MDK-ARM\build_$($role.ToLower()).log"
     $argsList = @('-b', ('"{0}"' -f $projectPath), '-t', $role, '-o', ('"{0}"' -f $logPath))

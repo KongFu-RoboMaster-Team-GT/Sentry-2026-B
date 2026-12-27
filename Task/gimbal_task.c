@@ -1,4 +1,5 @@
 #include "gimbal_task.h"
+#include "motion.h"
 #include "control_config.h"
 #include "control_geometry.h"
 #include "yaw_control.h"
@@ -73,28 +74,35 @@ static void lock_yaw_target(float measured)
 }
 #endif
 
-static void km_control(gimbal_t *gimbal);
-static void rc_control(gimbal_t *gimbal);
+static uint8_t rc_control(gimbal_t *gimbal);
+uint8_t rc_estop = 0u;   /* SwD 急停状态，全局供底盘/发射模块使用 */
+/* CMD01 云台门控（单点）：返回 1 = 上位机云台指令必须被忽略。
+ * 键鼠模式已删除（HEAD ≥ 本次 commit），云台控制源只剩"遥控 / 上位机(CMD01)"：
+ *   - 遥控器在控制（SwD 急停，或 yaw 摇杆 ch3 偏离中位）时 CMD01 被忽略，
+ *     待执行量被清空；摇杆回中 / 急停解除后 CMD01 自动重新生效；
+ *   - ch2 偏离中位只接管 pitch，不屏蔽 yaw；回中不补执行旧 pitch 增量。
+ *   - 优先级：SwD 急停 > 遥控摇杆 > CMD01。急停三路（SwD/CMD04/校准）
+ *     语义不变，在任务主流程中另有独立清零路径。 */
+static uint8_t pc_aim_suppressed(void)
+{
+	return rc_estop ||
+        (board_rc_input_valid() && control_rc_delta(key.ch3, RC_CH_CENTER_CNT, RC_CH_DEADBAND) != 0);
+}
 static void pitch_constraint(gimbal_t *gimbal);
 static void yaw_constraint(gimbal_t *gimbal);
 
-#define RC_DEADBAND 20
-#define MOUSE_DEADBAND 3
-#define RC_CH_CENTER 1024.0f
-#define RC_CH_RANGE 660.0f
 #define RC_PITCH_ABS_MAX_DEG 32.0f
+
+/* SwA 扫图，负值顺时针。仅改变巡逻目标，手动 yaw 与 CMD01 独立。 */
+#define PATROL_YAW_RATE_RAD_S (-2.5f)
+#define PATROL_YAW_ACCEL_RAD_S2 10.0f
 
 #define PITCH_RATE_LPF_ALPHA 0.10f
 #define PITCH_HOLD_ERR_DEG 0.20f
 #define PITCH_HOLD_RATE_DPS 2.5f
-#define PITCH_CMD_LIMIT 7000.0f
+#define PITCH_CMD_LIMIT 12000.0f
 #define PITCH_CMD_DEADZONE 90.0f
 #define PITCH_CMD_SLEW_STEP 120.0f
-
-static float abs_f32(float x)
-{
-    return (x >= 0.0f) ? x : -x;
-}
 
 static float clamp_f32(float x, float min_v, float max_v)
 {
@@ -107,39 +115,6 @@ static float clamp_f32(float x, float min_v, float max_v)
         return min_v;
     }
     return x;
-}
-
-static float slew_limit_f32(float target, float current, float step)
-{
-    float delta = target - current;
-    if (delta > step)
-    {
-        delta = step;
-    }
-    else if (delta < -step)
-    {
-        delta = -step;
-    }
-    return current + delta;
-}
-
-static int16_t rc_delta_with_deadband(uint16_t ch)
-{
-    int16_t delta = (int16_t)ch - 1024;
-    if ((delta > -RC_DEADBAND) && (delta < RC_DEADBAND))
-    {
-        return 0;
-    }
-    return delta;
-}
-
-static int16_t mouse_delta_with_deadband(int16_t v)
-{
-    if ((v > -MOUSE_DEADBAND) && (v < MOUSE_DEADBAND))
-    {
-        return 0;
-    }
-    return v;
 }
 
 void GIMBAL_TASK(void const *pvParameters)
@@ -177,12 +152,18 @@ void GIMBAL_TASK(void const *pvParameters)
     gimbal.target_yaw = mahony.YAW;
 #endif
     gimbal.target_pitch = mahony.PITCH;
+    pc_note_attitude(mahony.YAW);
     SMC_IntegralClear(&yaw);
     SMC_IntegralClear(&pitch);
 
     float pitch_rate_dps_lpf = 0.0f;
     float yaw_rate_dps_lpf = 0.0f;
     float pitch_cmd_last = 0.0f;
+    float patrol_rate_rad_s = 0.0f;
+    /* Absolute RC pitch is recalculated every millisecond. Hold the PC
+     * reference separately; a consumed increment must never be replayed. */
+    float pc_pitch_ref = 0.0f;
+    uint8_t pc_pitch_active = 0;
 
     uint8_t last_sw = key.sw;
 #if BOARD_ROLE == BOARD_UPPER
@@ -190,11 +171,30 @@ void GIMBAL_TASK(void const *pvParameters)
 #endif
     while (1)
     {
+            pc_note_attitude(mahony.YAW);
+#if BOARD_ROLE == BOARD_SINGLE
+            if (pc_stop_active())
+            {
+                patrol_rate_rad_s = 0.0f;
+                pc_pitch_active = 0;
+                pc_clear_command();
+                CAN_cmd_pitch(0); CAN_cmd_yaw(0);
+                SMC_Clear(&yaw); SMC_Clear(&pitch);
+                gimbal.target_yaw = mahony.YAW;
+                gimbal.target_pitch = mahony.PITCH;
+                pitch_cmd_last = yaw_rate_dps_lpf = pitch_rate_dps_lpf = 0;
+                osDelayUntil(&xLastWakeTime, xFrequency);
+                continue;
+            }
+#endif
 #if BOARD_ROLE == BOARD_UPPER
             uint8_t valid_yaw = control_finite(mahony.YAW) && control_finite(mahony.g_smc[2]);
             uint8_t valid_pitch = control_finite(mahony.PITCH) && control_finite(mahony.g_smc[1]);
             if (calibrate.flag == 1 || !board_motion_enabled())
             {
+                patrol_rate_rad_s = 0.0f;
+                pc_pitch_active = 0;
+                pc_clear_command();
                 CAN_cmd_pitch(0); CAN_cmd_yaw(0);
                 if (calibrate.flag == 1) CAN_cmd_shoot(0, 0, 0);
                 if (valid_yaw)
@@ -242,6 +242,7 @@ void GIMBAL_TASK(void const *pvParameters)
 #endif
             if (key.sw != last_sw)
             {
+                pc_pitch_active = 0;
                 last_sw = key.sw;
 #if BOARD_ROLE == BOARD_UPPER
                 if (valid_yaw) lock_yaw_target(gimbal.measured_yaw);
@@ -254,23 +255,73 @@ void GIMBAL_TASK(void const *pvParameters)
                 SMC_IntegralClear(&pitch);
             }
 
-			if (key.sw == 1)
+			/* 急停开关 = SwD（ch9）：通道 > 0（上拨）= 急停，下拨 = 正常。
+			 * 2026-12-19 注释纠正：原注释写"ch7 / 负=急停"是历史错误，
+			 * 实际 key.sw_estop=(ch9>0)（remote_control.c:289/330）。
+			 * 巡航(sw_patrol)与全部云台输出都受这道急停门控——拨错方向会
+			 * 表现为"SWA 拨上也不巡航"，先确认 SwD 在下位。 */
+			rc_estop = key.sw_estop;
+
+			/* CMD01 云台门控（单点）：键鼠模式已删除，云台控制源只剩
+			 * 遥控器与上位机 CMD01 两条。见 pc_aim_suppressed()。 */
 			{
-				km_control(&gimbal);
+                float pc_aim_yaw, pc_aim_pitch;
+                uint8_t manual_pitch = rc_estop ? 0u : rc_control(&gimbal);
+                uint8_t allow_pitch = !manual_pitch && !calibrate.flag;
+#if BOARD_ROLE == BOARD_UPPER
+                allow_pitch = allow_pitch && valid_pitch;
+#endif
+                if (pc_aim_suppressed())
+                {
+                    pc_pitch_active = 0;
+                    pc_clear_command();
+                }
+                else
+                {
+                    /* ch2 only takes over pitch. Keep yaw arbitration unchanged. */
+                    uint8_t fresh;
+                    uint8_t pending = pc_take_aim_snapshot(&pc_aim_yaw, &pc_aim_pitch, &fresh);
+                    if (!allow_pitch || !fresh) pc_pitch_active = 0;
+                    if (pending)
+                    {
+                        gimbal.target_yaw += pc_aim_yaw;
+                        if (allow_pitch && pc_aim_pitch != 0.0f)
+                        {
+                            if (!pc_pitch_active) pc_pitch_ref = gimbal.target_pitch;
+                            pc_pitch_ref = clamp_f32(pc_pitch_ref + pc_aim_pitch,
+                                -RC_PITCH_ABS_MAX_DEG, RC_PITCH_ABS_MAX_DEG);
+                            pc_pitch_active = 1;
+                        }
+                    }
+                    if (pc_pitch_active) gimbal.target_pitch = pc_pitch_ref;
+                }
 			}
-			else if (key.sw == 0)
-			{
-				rc_control(&gimbal);
-			}
-				
+
+            /* SwA 决定扫图，CMD07 不覆盖实体开关。接管或停止时立即撤掉
+             * 巡逻增量，再次启用时从零加速。控制器的目标角使用度。 */
+            if (!rc_estop && key.sw_patrol && !pc_stop_active() && !calibrate.flag &&
+#if BOARD_ROLE == BOARD_UPPER
+                valid_yaw && board_rc_input_valid() &&
+#endif
+                control_rc_delta(key.ch3, RC_CH_CENTER_CNT, RC_CH_DEADBAND) == 0)
+            {
+                patrol_rate_rad_s = control_slew(PATROL_YAW_RATE_RAD_S, patrol_rate_rad_s,
+                                                 PATROL_YAW_ACCEL_RAD_S2 * SAMPLE_PERIOD);
+                gimbal.target_yaw += patrol_rate_rad_s * CONTROL_RAD_TO_DEG * SAMPLE_PERIOD;
+            }
+            else
+            {
+                patrol_rate_rad_s = 0.0f;
+            }
+
 #if BOARD_ROLE != BOARD_UPPER
       zerocheckangle(&gimbal.target_yaw, &mahony.YAW);
 #endif
 			pitch_constraint(&gimbal);
 			yaw_constraint(&gimbal);
 
-        float pitch_rate_dps = mahony.g_smc[1] * 57.2958f;
-        float yaw_rate_dps = mahony.g_smc[2] * 57.2958f;
+        float pitch_rate_dps = mahony.g_smc[1] * CONTROL_RAD_TO_DEG;
+        float yaw_rate_dps = mahony.g_smc[2] * CONTROL_RAD_TO_DEG;
 #if BOARD_ROLE == BOARD_UPPER
         if (valid_yaw)
         {
@@ -318,18 +369,18 @@ void GIMBAL_TASK(void const *pvParameters)
 
         gimbal.pitch_output = -1.0f * gimbal.pitch_output;
 
-        if ((abs_f32(gimbal.target_pitch - mahony.PITCH) < PITCH_HOLD_ERR_DEG)
-            && (abs_f32(pitch_rate_dps_lpf) < PITCH_HOLD_RATE_DPS))
+        if ((control_abs(gimbal.target_pitch - mahony.PITCH) < PITCH_HOLD_ERR_DEG)
+            && (control_abs(pitch_rate_dps_lpf) < PITCH_HOLD_RATE_DPS))
         {
             gimbal.pitch_output = 0.0f;
             SMC_IntegralClear(&pitch);
         }
 
         gimbal.pitch_output = clamp_f32(gimbal.pitch_output, -PITCH_CMD_LIMIT, PITCH_CMD_LIMIT);
-        gimbal.pitch_output = slew_limit_f32(gimbal.pitch_output, pitch_cmd_last, PITCH_CMD_SLEW_STEP);
+        gimbal.pitch_output = control_slew(gimbal.pitch_output, pitch_cmd_last, PITCH_CMD_SLEW_STEP);
         pitch_cmd_last = gimbal.pitch_output;
 
-        if (abs_f32(gimbal.pitch_output) < PITCH_CMD_DEADZONE)
+        if (control_abs(gimbal.pitch_output) < PITCH_CMD_DEADZONE)
         {
             gimbal.pitch_output = 0.0f;
         }
@@ -362,33 +413,19 @@ void GIMBAL_TASK(void const *pvParameters)
     }
 }
 
-static void km_control(gimbal_t *gimbal)
-{
-    if (key.mouse_btn_r == 0)
-    {
-        int16_t mx = mouse_delta_with_deadband(key.mouse_x);
-        int16_t my = mouse_delta_with_deadband(key.mouse_y);
-        gimbal->target_yaw += MOUSE_X_MAP * mx * 0.001f;
-        gimbal->target_pitch += MOUSE_Y_MAP * my * 0.001f;
-    }
-    else if (key.mouse_btn_r == 1)
-    {
-#if BOARD_ROLE == BOARD_UPPER
-        if (control_finite(usb.deltaYaw) && control_abs(usb.deltaYaw) <= 180.0f)
-            gimbal->target_yaw += usb.deltaYaw;
-#else
-        gimbal->target_yaw +=  usb.deltaYaw;
-#endif
-        gimbal->target_pitch +=  usb.deltaPitch;
-    }
-	usb.deltaPitch = 0.0f;
-	usb.deltaYaw = 0.0f;
-}
 
-static void rc_control(gimbal_t *gimbal)
+/* The same sample and deadband determine both RC pitch and PC takeover. */
+static uint8_t rc_control(gimbal_t *gimbal)
 {
-    int16_t ch3_delta = rc_delta_with_deadband(key.ch3);
-    float pitch_axis = ((float)key.ch2 - RC_CH_CENTER) / RC_CH_RANGE;
+    /* 没有有效遥控输入时 key 里通道全是 0，而中位是 1024：直接算会得到 -1024 的满偏，
+     * 上电后云台朝一个方向一直转，接上遥控器才停（2026-12-03 实测）。
+     * 无输入 -> 按中位处理，云台保持不动。 */
+    const uint8_t rc_valid = board_rc_input_valid();
+    int16_t ch3_delta = rc_valid ?
+        control_rc_delta(key.ch3, RC_CH_CENTER_CNT, RC_CH_DEADBAND) : 0;
+    int16_t ch2_delta = rc_valid ?
+        control_rc_delta(key.ch2, RC_CH_CENTER_CNT, RC_CH_DEADBAND) : 0;
+    float pitch_axis = (float)ch2_delta / RC_CH_RANGE;
 #if BOARD_ROLE == BOARD_UPPER
     uint32_t now = HAL_GetTick();
     uint32_t elapsed = yaw_rc_tick_seen ? (uint32_t)(now - yaw_rc_last_tick) : 1u;
@@ -426,13 +463,13 @@ static void rc_control(gimbal_t *gimbal)
     gimbal->target_pitch = clamp_f32(MOUSE_Y_MAP * pitch_axis * RC_PITCH_ABS_MAX_DEG,
                                      -RC_PITCH_ABS_MAX_DEG,
                                      RC_PITCH_ABS_MAX_DEG);
+    return ch2_delta != 0;
 }
 
 static void pitch_constraint(gimbal_t *gimbal)
 {
-    gimbal->target_pitch = (gimbal->target_pitch > 32.0f) ? 32.0f : 
-                           (gimbal->target_pitch < -32.0f) ? -32.0f : 
-                           gimbal->target_pitch;
+    gimbal->target_pitch = clamp_f32(gimbal->target_pitch,
+                                     -RC_PITCH_ABS_MAX_DEG, RC_PITCH_ABS_MAX_DEG);
 }
 
 static void yaw_constraint(gimbal_t *gimbal)

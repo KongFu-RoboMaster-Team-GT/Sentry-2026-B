@@ -6,6 +6,7 @@
 #include "control_task.h"
 
 #define BOARD_CHASSIS_INPUT_ID 0x320u
+#define BOARD_CHASSIS_OMEGA_ID 0x322u
 #define BOARD_YAW_COMMAND_ID 0x321u
 #define BOARD_YAW_FEEDBACK_ID 0x324u
 #define BOARD_STATUS_ID 0x32Fu
@@ -47,7 +48,7 @@ typedef struct {
     board_can_diag_t can1;
     board_can_diag_t can2;
     /* UPPER CAN1 motor feedback only: indices are feedback ID minus 0x201.
-     * Includes friction 0/1, trigger 2 and pitch 5; never board-link frames. */
+     * Includes friction 0/1, trigger 2 and pitch 6; never board-link frames. */
     uint32_t motor_can1_rx_count[7];
     uint32_t motor_can1_last_tick_ms[7];
     uint32_t motor_can1_age_ms[7];
@@ -91,6 +92,20 @@ typedef struct {
     uint32_t wheel_output_sign_flip_count[4];
     uint32_t zero_request_count, calibration_reset_count, control_max_gap_ms;
     uint32_t send_gate_drop_count;
+    /* Chassis power limit (diagnostic_version 2). source: 0=referee
+     * Chassis_Power_Max, 1=fallback default. fallback_count counts edges
+     * into the default source only. scale is the applied output factor. */
+    float power_est_w, power_limit_scale;
+    uint16_t power_limit_w;
+    uint8_t power_limit_source;
+    uint32_t power_limit_fallback_count, power_limit_active_count;
+    /* Per-ms counter: ++ every loop while the referee Chassis_Power_Max is
+     * clamped to CHASSIS_POWER_REFEREE_MAX_W (diagnostic_version 3). Chosen
+     * over edge counting because a *sustained* mis-clamp (e.g. 2026 rules
+     * raising the limit above 300W) keeps growing linearly and is obvious in
+     * a diag dump, while an edge count would stay at 1 and look like a
+     * one-off glitch. */
+    uint32_t power_clamp_hit_count;
 } board_lower_diag_t;
 
 extern volatile board_lower_diag_t lower_diag;
@@ -109,7 +124,29 @@ void BOARD_LINK_TASK(void const *argument);
 void board_link_poll(void);
 uint8_t board_link_receive(uint32_t id, const uint8_t data[8]);
 void board_note_input(void);
+/* CMD05：把 PC 速度转成摇杆通道注入 0x320（仅上板生效，超时自动回落遥控）。
+ * wz 走独立的 0x322 角速度帧，下板直接写 chassis_target_omega。 */
+void board_set_pc_velocity(float vx, float vy, float wz);
+/* 下板：取 PC 角速度（新鲜期内有效）。返回 1 表示本次应顶替自转/跟随。 */
+uint8_t board_pc_omega_fresh(float *out);
 uint8_t board_motion_enabled(void);
+/* SwD 急停是否当前有效（遥控在线 且 ch9 在急停位）。急停优先于 CMD09 授权；
+ * CMD06 data[15] bit4 与 board_motion_enabled() 共用这一个口径。 */
+uint8_t board_rc_estop_active(void);
+uint8_t board_rc_input_valid(void);
+/* CMD 0x0B：RC 避障守护。上位机（rc_guard_node）用雷达/地图判定"当前行驶方向
+ * 有障碍"时置 block=1；生效期间 0x320 帧里的遥控平移通道（ch0/ch1）被钳回中位，
+ * 只拦遥控摇杆、不拦 PC 速度注入（自主导航有自己的保护）。超时
+ * PC_RC_GUARD_TIMEOUT_MS 没有新帧即自动失效 → 退回纯遥控。 */
+void board_set_rc_guard(uint8_t block);
+uint8_t board_rc_guard_active(void);
+/* CMD09 自主授权：置位后 motion_enabled 不再要求遥控在线（急停仍然优先）。 */
+void board_set_autonomy(uint8_t on);
+uint8_t board_autonomy_enabled(void);
+/* 诊断：PC 速度是否新鲜（200ms 内）、是否正在顶替摇杆注入 0x320。 */
+uint8_t board_pc_vel_seen(void);
+uint8_t board_pc_vel_active(void);
+uint8_t board_chassis_link_ok(void);
 uint8_t board_yaw_enabled(void);
 uint8_t board_lower_online(void);
 uint8_t board_prepare_chassis_input(void);

@@ -4,16 +4,20 @@
 #include <stddef.h>
 typedef struct {
     uint16_t ch0, ch1, ch2, ch3;
-    uint8_t sw, pause, btn_l, btn_r;
+    uint8_t sw, pause;
+    uint8_t sw_patrol, sw_spin, sw_friction, sw_estop, sw_ch8;
+    int16_t rc6, rc7, rc8, rc9;
+    uint8_t btn_l, btn_r;
+    /* 板间链路 0x320 flags bit4/5：PC 速度标记与坐标系（仅 LOWER 填充） */
+    uint8_t pc_vel;
+    uint8_t pc_vel_gimbal;
     uint16_t dial;
     uint8_t trigger;
-    int16_t mouse_x, mouse_y, mouse_z;
-    uint8_t mouse_btn_l, mouse_btn_r, mouse_btn_m;
-    uint16_t key_w, key_s, key_a, key_d, key_shift, key_ctrl;
-    uint16_t key_q, key_e, key_r, key_f, key_g, key_z;
-    uint16_t key_x, key_c, key_v, key_b, crc;
+    /* 键鼠字段已删除；保留 key_b（校准入口） */
+    uint16_t key_b, crc;
 } VTM_Data_t;
 extern VTM_Data_t key;
+extern uint8_t rc_estop;
 typedef struct { uint8_t flag; } test_calibrate_t;
 extern test_calibrate_t calibrate;
 uint32_t osKernelSysTick(void);

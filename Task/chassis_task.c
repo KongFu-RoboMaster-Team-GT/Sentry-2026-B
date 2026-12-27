@@ -1,8 +1,10 @@
 #include "chassis_task.h"
+#include "motion.h"
 #include "control_geometry.h"
 #if BOARD_ROLE == BOARD_LOWER
 #include "board_link.h"
 #include "chassis_control.h"
+#include "dvc_referee.h"
 #endif
 
 PID_t chassis[4];
@@ -10,24 +12,130 @@ PID_t follow_pid;
 chassis_motion_value_t chassis_motion;
 extern VTM_Data_t key;
 
+/* 每轮方向符号：1=与指令同向，-1=该轮编码器/接线反向。
+ * 反馈与下发必须乘同一个符号，否则 PID 会朝错误方向越纠越远（实测形态：
+ * 四轮电流打满、车体净力矩≈0、gyro 不转）。
+ * 2026-11-28 实测指向 M3（索引 2）为 -1，但需上车用 lab.py diag 双击确认后
+ * 才允许改这里；在此之前保持全 1，行为与改动前完全一致。 */
+const float chassis_wheel_sign[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+
+/* 左前、右前、左后、右后对应 CAN ID 4、3、1、2。
+ * 反馈、离线保护和电流发送共用这张表，表内为从 0 开始的硬件索引。 */
+static const uint8_t chassis_wheel_map[4] = {3u, 2u, 0u, 1u};
+
 static uint8_t chassis_follow_enabled = 0;
-static uint8_t last_key_f = 0;
 #if BOARD_ROLE == BOARD_LOWER
 static float gimbal_vx_applied, gimbal_vy_applied, chassis_omega_applied;
 static uint8_t chassis_idle_latched = 1, chassis_brake_timing;
 static uint32_t chassis_brake_start;
 static uint8_t chassis_last_stop_requested = 1;
 static int16_t chassis_last_command[4];
+
+/* ---- 底盘功率限制（输出级，LOWER 专属） ----
+ * 模型：P_est = Σ (Ke·I·ω_rotor + R·I²)，整体下限 0。
+ * 推导（M3508 + C620，常数取自 DJI 规格）：
+ *   M3508 模块空载 482 rpm @24V 为输出轴转速，乘减速比 G=19.20320856
+ *   得转子空载角速度 ω0 = 482·G·2π/60 ≈ 969.3 rad/s；
+ *   反电动势常数 Ke ≈ 24V/ω0 ≈ 0.0248 V·s/rad（SI 单位下 Kt = Ke）。
+ *   单电机电磁功率 P = e·i = Ke·I·ω_rotor（减速比在 Kt·I·G 与 ω_rotor/G
+ *   的乘积中相消）；加绕组铜损 R·I²（CHASSIS_MOTOR_RESISTANCE_OHM）。
+ * 电流换算：C620 电流指令 16384 ↔ 20A，即 I[A] = cmd/819.2（带符号，
+ *   与 CHASSIS_MOTOR_CMD_PER_RPS 同源）。
+ * 为什么用带符号功率、且整体下限 0：
+ *   反接制动/急停换向瞬间四轮 I 与 ω 反号，Ke·I·ω < 0 是回充——能量
+ *   回到母线抵消其他电机的取电，而裁判系统在电源侧测量的是直流净输入
+ *   功率、不计回充。若按 |I|·|ω| 双取绝对值，换向瞬间会凭空估出
+ *   ~365W 并把输出压到无力，属于误限。求和后 floor 到 0 既与裁判
+ *   计量一致，也保证纯回充时不缩输出。
+ * 堵转保护：ω=0 时反电动势项为 0，铜损项使估计有界（4×10A → R·ΣI²
+ *   ≈ 80W > 60W 默认限，会被正确限幅），旧 |I|·|ω| 模型在堵转下估计
+ *   为 0、毫无保护，该问题由铜损项一并覆盖。
+ * 缩放策略：超限时立即按 p_limit/p_est 硬缩放（保护不等滤波收敛），
+ *   回到限内后缩放系数经一阶滤波缓慢回升，避免在阈值附近抖动。 */
+#define CHASSIS_POWER_DEFAULT_W    60.0f
+/* 裁判 Robot_Status.Chassis_Power_Max 的合法上限（RM 规则上限之上留裕量）。
+ * 超过即视为非法（如未初始化/坏包写出的 65535），钳到该值，防止功率上限虚设。 */
+#define CHASSIS_POWER_REFEREE_MAX_W 300.0f
+#define CHASSIS_POWER_CMD_PER_AMP  819.2f
+#define CHASSIS_POWER_BACK_EMF_K   0.0248f
+#define CHASSIS_POWER_FILTER_ALPHA 0.05f
+
+static float chassis_power_scale = 1.0f;
+static uint8_t chassis_power_prev_default;
+
+static void chassis_power_limit(void)
+{
+    float p_est = 0.0f, p_limit, target;
+    uint8_t i;
+    uint8_t use_default;
+
+    for (i = 0; i < 4; ++i)
+    {
+        float amp = chassis_motion.motor_output_value[i] / CHASSIS_POWER_CMD_PER_AMP;
+        p_est += CHASSIS_POWER_BACK_EMF_K * amp * chassis_motion.wheel_now_omega[i] +
+                 CHASSIS_MOTOR_RESISTANCE_OHM * amp * amp;
+    }
+    /* 回充不算消耗：裁判只计电源侧正向净功率（见上方注释）。 */
+    if (p_est < 0.0f) p_est = 0.0f;
+
+    /* 先做掉线检测：本函数由底盘任务 1ms 周期调用，裁判断流超过
+     * REFEREE_OFFLINE_TIMEOUT_MS 后 Referee_Status 被置回 DISABLE，
+     * 下面的判断随即退回默认功率上限。 */
+    Referee_Timeout_Update(&referee);
+
+    /* 裁判系统在线且给出正值时用其功率上限，否则退回固定默认值。
+     * 裁判值超过合法上限（如 65535）时钳到 CHASSIS_POWER_REFEREE_MAX_W，
+     * 防止非法大值使功率限制虚设。 */
+    use_default = !(referee.Referee_Status == Referee_Status_ENABLE &&
+                    referee.Robot_Status.Chassis_Power_Max > 0u);
+    if (use_default) p_limit = CHASSIS_POWER_DEFAULT_W;
+    else
+    {
+        p_limit = (float)referee.Robot_Status.Chassis_Power_Max;
+        if (p_limit > CHASSIS_POWER_REFEREE_MAX_W)
+        {
+            p_limit = CHASSIS_POWER_REFEREE_MAX_W;
+            /* 每 ms 累加而非边沿计数：持续性误钳（如规则上调超 300W 被静默
+             * 误限）会让计数线性增长，实测 dump 一眼可辨；边沿计数恒为 1
+             * 反而像偶发毛刺。 */
+            ++lower_diag.power_clamp_hit_count;
+        }
+    }
+
+    if (use_default && !chassis_power_prev_default)
+        ++lower_diag.power_limit_fallback_count;
+    chassis_power_prev_default = use_default;
+
+    target = (p_est > p_limit && p_est > 0.0f) ? p_limit / p_est : 1.0f;
+    chassis_power_scale += CHASSIS_POWER_FILTER_ALPHA * (target - chassis_power_scale);
+    if (target < 1.0f) chassis_power_scale = target; /* 超限立即生效 */
+    if (chassis_power_scale > 1.0f) chassis_power_scale = 1.0f;
+    if (chassis_power_scale < 0.0f) chassis_power_scale = 0.0f;
+
+    for (i = 0; i < 4; ++i)
+        chassis_motion.motor_output_value[i] *= chassis_power_scale;
+
+    lower_diag.power_est_w = p_est;
+    lower_diag.power_limit_scale = chassis_power_scale;
+    lower_diag.power_limit_w = (uint16_t)p_limit;
+    lower_diag.power_limit_source = use_default;
+    if (chassis_power_scale < 0.999f)
+        ++lower_diag.power_limit_active_count;
+}
 #endif
 
 static void theta_calculate(chassis_motion_value_t *chassis_motion);
 static void output_map(float *value);
-static void km_control(void);
 static void chassis_wheel_inverse_resolution(chassis_motion_value_t *chassis_motion);
 static void gimbal_coordinate_resolution(float theta, chassis_motion_value_t *chassis_motion);
 static void rc_control(void);
 
-#define CHASSIS_RC_DEADBAND 20
+#if BOARD_ROLE == BOARD_LOWER
+#define CHASSIS_WHEEL_KP    0.25f
+#else
+#define CHASSIS_WHEEL_KP    0.45f
+#endif
+
 #define CHASSIS_ZERO_EPS_V  0.02f
 #define CHASSIS_ZERO_EPS_W  0.05f
 
@@ -69,35 +177,65 @@ static uint8_t chassis_can_release(uint8_t stop_requested)
 }
 #endif
 
-#if BOARD_ROLE != BOARD_LOWER
-static int16_t rc_delta_with_deadband(uint16_t ch)
+/* SwB 小陀螺开关：上板/单板由遥控器直接给 sw_spin；
+ * 下板经板间链路只拿到 pause 位（board_link 用 ch7 映射，见 control_config.h）。 */
+static uint8_t chassis_spin_requested(void)
 {
-	int16_t delta = (int16_t)ch - 1024;
-	if ((delta > -CHASSIS_RC_DEADBAND) && (delta < CHASSIS_RC_DEADBAND))
-	{
-		return 0;
-	}
-	return delta;
-}
+#if BOARD_ROLE == BOARD_LOWER
+	return (key.pause != 0u) ? 1u : 0u;
+#else
+	return (key.sw_spin != 0u) ? 1u : 0u;
 #endif
+}
+
+/* 小陀螺优先于跟随/停车：拨上即按固定角速度自转；
+ * 未开小陀螺且未开跟随时才把 omega 归零。
+ * 跟随模式下的 omega 由主循环中的 follow_pid 写入，此处不赋值。 */
+static void chassis_set_spin_omega(uint8_t spin)
+{
+	if (spin)
+	{
+		chassis_motion.chassis_target_omega = CHASSIS_SPIN_OMEGA_RPS;
+	}
+	else if (!chassis_follow_enabled)
+	{
+		chassis_motion.chassis_target_omega = 0.0f;
+	}
+}
+
+/* 急停/停车/输入失效共用：清四路速度环与跟随环、清斜坡状态、下发零电流。 */
+static void chassis_stop(void)
+{
+	uint8_t i;
+	chassis_motion.chassis_target_vx = 0.0f;
+	chassis_motion.chassis_target_vy = 0.0f;
+	chassis_motion.chassis_target_omega = 0.0f;
+	for (i = 0; i < 4; ++i) PID_Clear_Error(&chassis[i]);
+	PID_Clear_Error(&follow_pid);
+#if BOARD_ROLE == BOARD_LOWER
+	gimbal_vx_applied = gimbal_vy_applied = chassis_omega_applied = 0.0f;
+	for (i = 0; i < 4; ++i)
+	{
+		chassis_motion.wheel_target_omega[i] = 0;
+		chassis_motion.motor_output_value[i] = 0;
+		chassis_last_command[i] = 0;
+	}
+#endif
+	CAN_cmd_chassis(0, 0, 0, 0);
+}
 
 void CHASSIS_TASK(void const * argument)
 {
     uint32_t xLastWakeTime = osKernelSysTick();
     const portTickType xFrequency = 1;
+    uint8_t i;
 #if BOARD_ROLE == BOARD_LOWER
     uint32_t previous_loop_tick = HAL_GetTick();
-    lower_diag.diagnostic_version = 1;
+    lower_diag.diagnostic_version = 3;
 #endif
-    PID_Clear_Error(&chassis[0]);
-    PID_Clear_Error(&chassis[1]);
-    PID_Clear_Error(&chassis[2]);
-    PID_Clear_Error(&chassis[3]);
-
-    PID_Init(&chassis[0], 0.95f, 0.1f, 0.0f, 0.0f, 10.0f, 10.0f, 0.0f);
-    PID_Init(&chassis[1], 0.95f, 0.1f, 0.0f, 0.0f, 10.0f, 10.0f, 0.0f);
-    PID_Init(&chassis[2], 0.95f, 0.1f, 0.0f, 0.0f, 10.0f, 10.0f, 0.0f);
-    PID_Init(&chassis[3], 0.95f, 0.1f, 0.0f, 0.0f, 10.0f, 10.0f, 0.0f);
+    /* PID_Init 内部已调用 PID_Clear_Error，无需重复清零。 */
+    for (i = 0; i < 4; ++i)
+        PID_Init(&chassis[i], CHASSIS_WHEEL_KP, 0.1f, 0.0f, 0.0f, 10.0f, 10.0f, 0.0f);
     PID_Init(&follow_pid, FOLLOW_KP, FOLLOW_KI, 0.0f, 0.0f, 1.0f, FOLLOW_OUT_MAX, FOLLOW_DEAD_ZONE);
 
 	  chassis_motion.gimbal_target_vx = 0.0f;
@@ -105,6 +243,13 @@ void CHASSIS_TASK(void const * argument)
 		chassis_motion.chassis_target_omega = 0.0f;
     while(1)
     {
+#if BOARD_ROLE == BOARD_SINGLE
+            if (pc_stop_active()) {
+                chassis_stop();
+                osDelayUntil(&xLastWakeTime, xFrequency);
+                continue;
+            }
+#endif
 #if BOARD_ROLE == BOARD_LOWER
             uint8_t motor_index;
             uint8_t previous_stale = lower_diag.stale_wheel_mask;
@@ -129,25 +274,14 @@ void CHASSIS_TASK(void const * argument)
              * still executes every 1ms using LOWER's local CAN2 feedback. */
             if (!board_prepare_chassis_input())
             {
-                uint8_t i;
-                for (i = 0; i < 4; ++i) PID_Clear_Error(&chassis[i]);
-                PID_Clear_Error(&follow_pid);
-                gimbal_vx_applied = gimbal_vy_applied = chassis_omega_applied = 0.0f;
+                chassis_stop();
                 chassis_idle_latched = lower_diag.idle_latched = 1;
                 chassis_brake_timing = 0;
-                for (i = 0; i < 4; ++i)
-                {
-                    chassis_motion.wheel_target_omega[i] = 0;
-                    chassis_motion.motor_output_value[i] = 0;
-                    chassis_last_command[i] = 0;
-                }
-                CAN_cmd_chassis(0, 0, 0, 0);
                 osDelayUntil(&xLastWakeTime, xFrequency);
                 continue;
             }
             if (board_take_chassis_reset())
             {
-                uint8_t i;
                 ++lower_diag.calibration_reset_count;
                 for (i = 0; i < 4; ++i) PID_Clear_Error(&chassis[i]);
             }
@@ -155,21 +289,17 @@ void CHASSIS_TASK(void const * argument)
 					chassis_motion.now_ecd = get_yaw_gimbal_motor_measure_point()->ecd;
 					theta_calculate(&chassis_motion);
 					
-					for (int i = 0; i < 4; i++)
+					for (i = 0; i < 4; i++)
 					{
-							chassis_motion.wheel_now_omega[i] = get_chassis_motor_measure_point(i)->speed_rpm * 0.1047f;
+							chassis_motion.wheel_now_omega[i] = chassis_wheel_sign[i] *
+								get_chassis_motor_measure_point(chassis_wheel_map[i])->speed_rpm * MOTOR_RPM_TO_RAD_PER_S;
 					}
-					if (key.sw == 1)
-					{
-						km_control();
-					}
-					else if (key.sw == 0)
-					{
-						rc_control();
-					}
+					/* 键鼠模式已删除：底盘控制源只剩遥控摇杆（含 CMD05 注入通道），
+				 * 始终走遥控路径。PC 速度由 board_link 在 0x320 帧层注入。 */
+					rc_control();
 
 					/* 底盘跟随：当跟随使能且未处于小陀螺模式时，用 theta PID 控制底盘旋转 */
-					uint8_t spinning = (key.sw == 1) ? key.key_shift : (key.pause != 0u);
+					uint8_t spinning = chassis_spin_requested();   /* SwB 小陀螺 */
 #if BOARD_ROLE == BOARD_LOWER
                     {
                         float follow_omega = chassis_follow_control(&follow_pid, chassis_motion.theta,
@@ -188,9 +318,23 @@ void CHASSIS_TASK(void const * argument)
 #endif
 
 #if BOARD_ROLE == BOARD_LOWER
-                    uint8_t stop_requested = chassis_motion.gimbal_target_vx == 0.0f &&
-                        chassis_motion.gimbal_target_vy == 0.0f &&
-                        chassis_motion.chassis_target_omega == 0.0f;
+                    /* PC 角速度：门控在 board_pc_omega_fresh() 里，这里只管用。
+                     * 必须放在"是否停车"判定之前，否则纯转向（vx=vy=0）会先被判停车。 */
+                    {
+                        float pc_wz;
+                        if (key.pc_vel != 0u && !spinning && board_pc_omega_fresh(&pc_wz) != 0u)
+                            /* spinning（SwB 小陀螺）时 PC 的 0x322 角速度不得覆盖，否则接上位机后
+                             * 小陀螺会被瞬间清零，表现为"按 SwB 底盘不转"（2026-12-03）。 */
+                            chassis_motion.chassis_target_omega = pc_wz;
+                    }
+                    /* 输入失效必须等同于停车：板间 CAN 一旦 bus-off / 断线，
+                     * 下板既收不到新指令也收不到急停，key 里的通道值是最后一次
+                     * 的注入值，只按"目标是否为零"判断会让底盘按旧指令一直跑
+                     * （2026-11-28 实测：CAN bus-off 后急停完全失效）。 */
+                    uint8_t stop_requested = !board_motion_enabled() ||
+                        (chassis_motion.gimbal_target_vx == 0.0f &&
+                         chassis_motion.gimbal_target_vy == 0.0f &&
+                         chassis_motion.chassis_target_omega == 0.0f);
                     if (stop_requested && !chassis_last_stop_requested) ++lower_diag.zero_request_count;
                     chassis_last_stop_requested = stop_requested;
 #endif
@@ -209,23 +353,7 @@ void CHASSIS_TASK(void const * argument)
 #endif
                 )
 			{
-				chassis_motion.chassis_target_vx = 0.0f;
-				chassis_motion.chassis_target_vy = 0.0f;
-				chassis_motion.chassis_target_omega = 0.0f;
-#if BOARD_ROLE == BOARD_LOWER
-                {
-                    uint8_t i;
-                    for (i = 0; i < 4; ++i) PID_Clear_Error(&chassis[i]);
-                    gimbal_vx_applied = gimbal_vy_applied = chassis_omega_applied = 0.0f;
-                    for (i = 0; i < 4; ++i)
-                    {
-                        chassis_motion.wheel_target_omega[i] = 0;
-                        chassis_motion.motor_output_value[i] = 0;
-                        chassis_last_command[i] = 0;
-                    }
-                }
-#endif
-				CAN_cmd_chassis(0, 0, 0, 0);
+				chassis_stop();
 			}
 
 			else
@@ -233,17 +361,15 @@ void CHASSIS_TASK(void const * argument)
 #if BOARD_ROLE == BOARD_LOWER
                 lower_diag.braking = stop_requested;
 #endif
-				PID_Set_Values(&chassis[0], chassis_motion.wheel_target_omega[0], chassis_motion.wheel_now_omega[0]);
-				PID_Set_Values(&chassis[1], chassis_motion.wheel_target_omega[1], chassis_motion.wheel_now_omega[1]);
-				PID_Set_Values(&chassis[2], chassis_motion.wheel_target_omega[2], chassis_motion.wheel_now_omega[2]);
-				PID_Set_Values(&chassis[3], chassis_motion.wheel_target_omega[3], chassis_motion.wheel_now_omega[3]);
+				for (i = 0; i < 4; ++i)
+					PID_Set_Values(&chassis[i], chassis_motion.wheel_target_omega[i], chassis_motion.wheel_now_omega[i]);
 
 #if BOARD_ROLE == BOARD_LOWER
                 {
-                    uint8_t i;
                     for (i = 0; i < 4; ++i)
                     {
-                        if (lower_diag.stale_wheel_mask & (1u << i))
+                        /* The mask uses CAN motor IDs, while the PID array uses wheel slots. */
+                        if (lower_diag.stale_wheel_mask & (1u << chassis_wheel_map[i]))
                         {
                             PID_Clear_Error(&chassis[i]);
                             chassis_motion.motor_output_value[i] = 0;
@@ -256,19 +382,20 @@ void CHASSIS_TASK(void const * argument)
                     }
                 }
 #else
-				PID_Calculate(&chassis[0], &chassis_motion.motor_output_value[0]);
-				PID_Calculate(&chassis[1], &chassis_motion.motor_output_value[1]);
-				PID_Calculate(&chassis[2], &chassis_motion.motor_output_value[2]);
-				PID_Calculate(&chassis[3], &chassis_motion.motor_output_value[3]);
+				for (i = 0; i < 4; ++i)
+					PID_Calculate(&chassis[i], &chassis_motion.motor_output_value[i]);
 #endif
 
-				output_map(&chassis_motion.motor_output_value[0]);
-				output_map(&chassis_motion.motor_output_value[1]);
-				output_map(&chassis_motion.motor_output_value[2]);
-				output_map(&chassis_motion.motor_output_value[3]);
+			for (i = 0; i < 4; ++i)
+			{
+				output_map(&chassis_motion.motor_output_value[i]);
+				chassis_motion.motor_output_value[i] *= chassis_wheel_sign[i];
+			}
+#if BOARD_ROLE == BOARD_LOWER
+			chassis_power_limit();
+#endif
 #if BOARD_ROLE == BOARD_LOWER
                 {
-                    uint8_t i;
                     for (i = 0; i < 4; ++i)
                     {
                         int16_t command = (int16_t)chassis_motion.motor_output_value[i];
@@ -278,8 +405,13 @@ void CHASSIS_TASK(void const * argument)
                     }
                 }
 #endif
-					CAN_cmd_chassis((int16_t)chassis_motion.motor_output_value[0], (int16_t)chassis_motion.motor_output_value[1], 
-								(int16_t)chassis_motion.motor_output_value[2], (int16_t)chassis_motion.motor_output_value[3]);
+					/* slot -> hw 重排后再发：CAN_cmd_chassis 的 4 个实参就是硬件电机 0..3 的顺序。 */
+					{
+						int16_t wheel_out[4];
+						for (i = 0; i < 4; ++i)
+							wheel_out[chassis_wheel_map[i]] = (int16_t)chassis_motion.motor_output_value[i];
+						CAN_cmd_chassis(wheel_out[0], wheel_out[1], wheel_out[2], wheel_out[3]);
+					}
 			}
 				osDelayUntil(&xLastWakeTime,xFrequency);
 		}
@@ -296,25 +428,51 @@ static void gimbal_coordinate_resolution(float theta, chassis_motion_value_t *ch
     /* Limit operator translation in the gun frame, BEFORE rotating the basis.
      * Body-frame components must follow theta during spin; their changing
      * coordinates are not a fresh acceleration request from the operator. */
-    control_slew_vector(vx, vy,
-                        &gimbal_vx_applied, &gimbal_vy_applied, CHASSIS_LINEAR_ACCEL_MPS2 * 0.001f);
+    /* Only a centered manual stop gets the faster ramp. Preserve the PC
+     * and spin paths, including their normal translation slew. */
+    const float slew_mps2 = (key.pc_vel == 0u && vx == 0.0f && vy == 0.0f &&
+                             chassis_motion->chassis_target_omega == 0.0f)
+                          ? CHASSIS_RC_STOP_DECEL_MPS2 : CHASSIS_LINEAR_ACCEL_MPS2;
+    control_slew_vector(vx, vy, &gimbal_vx_applied, &gimbal_vy_applied, slew_mps2 * 0.001f);
     vx = gimbal_vx_applied;
     vy = gimbal_vy_applied;
     chassis_omega_applied = control_slew(chassis_motion->chassis_target_omega, chassis_omega_applied,
                                         CHASSIS_ANGULAR_ACCEL_RPS2 * 0.001f);
     chassis_motion->chassis_target_omega = chassis_omega_applied;
 #endif
-    chassis_motion->chassis_target_vx = cos_theta * vx - sin_theta * vy;
-    chassis_motion->chassis_target_vy = sin_theta * vx + cos_theta * vy;
+    /* PC 速度坐标系由 CMD08 运行时选择（0x320 bit5）：
+     *   bit4=1, bit5=0 → 车体系直通，云台怎么转都不带偏平移；
+     *   bit4=1, bit5=1 → 云台系，走下面的 R(theta)，即原厂行为。
+     * 遥控摇杆（bit4=0）始终走云台系（小陀螺下车体在自转，只有云台系方向稳定）。 */
+#if BOARD_ROLE == BOARD_LOWER
+    if (key.pc_vel != 0u && key.pc_vel_gimbal == 0u)
+    {
+        chassis_motion->chassis_target_vx = vx;
+        chassis_motion->chassis_target_vy = vy;
+    }
+    else
+#endif
+    {
+        chassis_motion->chassis_target_vx = cos_theta * vx - sin_theta * vy;
+        chassis_motion->chassis_target_vy = sin_theta * vx + cos_theta * vy;
+    }
     chassis_wheel_inverse_resolution(chassis_motion);
 }
 
 static void chassis_wheel_inverse_resolution(chassis_motion_value_t *chassis_motion)
 {
-    chassis_motion->wheel_target_omega[0] = GEAR_RATIO * (0.707f * chassis_motion->chassis_target_vx - 0.707f * chassis_motion->chassis_target_vy - chassis_motion->chassis_target_omega * WHEEL_TO_CORE_DISTANCE) / WHEEL_RADIUS; //1
-    chassis_motion->wheel_target_omega[1] = GEAR_RATIO * (0.707f * chassis_motion->chassis_target_vx + 0.707f * chassis_motion->chassis_target_vy - chassis_motion->chassis_target_omega * WHEEL_TO_CORE_DISTANCE) / WHEEL_RADIUS; //2
-    chassis_motion->wheel_target_omega[2] = GEAR_RATIO * (-0.707f * chassis_motion->chassis_target_vx + 0.707f * chassis_motion->chassis_target_vy - chassis_motion->chassis_target_omega * WHEEL_TO_CORE_DISTANCE) / WHEEL_RADIUS; //3
-    chassis_motion->wheel_target_omega[3] = GEAR_RATIO * (-0.707f * chassis_motion->chassis_target_vx - 0.707f * chassis_motion->chassis_target_vy - chassis_motion->chassis_target_omega * WHEEL_TO_CORE_DISTANCE) / WHEEL_RADIUS; //4
+    /* 45° 全向轮，按左前、右前、左后、右后计算电机转速。
+     * 与原全向轮工程相同，四轮共用 -wz*D。按当前车头和轮位，
+     * CAN ID 1..4 的前进符号为 +--+（实车 SwB 误前进时的组合），
+     * 左移为 ++--，顺时针自转为 ++++。不要再对右轮单独反号。 */
+    const float x = 0.707f * chassis_motion->chassis_target_vx;
+    const float y = 0.707f * chassis_motion->chassis_target_vy;
+    const float spin = -chassis_motion->chassis_target_omega * WHEEL_TO_CORE_DISTANCE;
+    const float scale = GEAR_RATIO / WHEEL_RADIUS;
+    chassis_motion->wheel_target_omega[0] = scale * ( x - y + spin);
+    chassis_motion->wheel_target_omega[1] = scale * (-x - y + spin);
+    chassis_motion->wheel_target_omega[2] = scale * ( x + y + spin);
+    chassis_motion->wheel_target_omega[3] = scale * (-x + y + spin);
 }
 
 static void theta_calculate(chassis_motion_value_t *chassis_motion)
@@ -323,41 +481,15 @@ static void theta_calculate(chassis_motion_value_t *chassis_motion)
     chassis_motion->theta = control_encoder_yaw((uint16_t)chassis_motion->now_ecd,
                                                CHASSIS_YAW_ZERO_ECD, CHASSIS_YAW_ECD_SIGN);
 #else
-    chassis_motion->theta = (chassis_motion->now_ecd - 6128.0f) * 360.0f / 8192.0f;
+    /* 单板沿用历史零点 6128；不归一化，保持多圈连续。 */
+    chassis_motion->theta = control_encoder_deg(chassis_motion->now_ecd,
+                                                (float)CHASSIS_YAW_ZERO_ECD_SINGLE);
 #endif
 }
 
 static void output_map(float *value)
 {
-    *value *= 819.2f; 
-}
-
-static void km_control(void)
-{
-	chassis_motion.gimbal_target_vx = (key.key_w - key.key_s) * 1.5f;
-	chassis_motion.gimbal_target_vy = (key.key_a - key.key_d) * 1.5f;
-
-	/* F 键按下瞬间切换底盘跟随开关 */
-	if (key.key_f && !last_key_f)
-	{
-		chassis_follow_enabled ^= 1u;
-		PID_Clear_Error(&follow_pid);
-	}
-	last_key_f = key.key_f;
-
-	if (key.key_shift)
-	{
-#if BOARD_ROLE == BOARD_LOWER
-        chassis_motion.chassis_target_omega = CHASSIS_SPIN_OMEGA_RPS;
-#else
-		chassis_motion.chassis_target_omega = 2 * PI; /* 小陀螺优先 */
-#endif
-	}
-	else if (!chassis_follow_enabled)
-	{
-		chassis_motion.chassis_target_omega = 0.0f;
-	}
-	/* 跟随模式下 omega 由主循环中的 follow_pid 写入，此处不赋值 */
+    *value *= CHASSIS_MOTOR_CMD_PER_RPS;
 }
 
 static void rc_control(void)
@@ -367,35 +499,19 @@ static void rc_control(void)
     chassis_motion.gimbal_target_vx = CHASSIS_RC_FORWARD_SIGN * chassis_rc_axis(channels[CHASSIS_RC_FORWARD_CHANNEL]);
     chassis_motion.gimbal_target_vy = CHASSIS_RC_LEFT_SIGN * chassis_rc_axis(channels[CHASSIS_RC_LEFT_CHANNEL]);
 #else
-	int16_t ch0_delta = rc_delta_with_deadband(key.ch0);
-	int16_t ch1_delta = rc_delta_with_deadband(key.ch1);
-
-	chassis_motion.gimbal_target_vx = ch0_delta / 660.0f;
-	chassis_motion.gimbal_target_vy = -ch1_delta / 660.0f;
+	chassis_motion.gimbal_target_vx =
+		control_rc_delta(key.ch0, RC_CH_CENTER_CNT, RC_CH_DEADBAND) / RC_CH_RANGE;
+	chassis_motion.gimbal_target_vy =
+		-control_rc_delta(key.ch1, RC_CH_CENTER_CNT, RC_CH_DEADBAND) / RC_CH_RANGE;
 #endif
 
-	/* ch9（四拨杆）电平直读：下拨 btn_l=1 开跟随，上拨 btn_l=0 关跟随 */
-	if (chassis_follow_enabled != key.btn_l)
-	{
-		chassis_follow_enabled = key.btn_l;
-		if (!chassis_follow_enabled)
-		{
-			PID_Clear_Error(&follow_pid);
-		}
-	}
+	/* 底盘跟随已停用（2026-12-01）：key.btn_l 与 key.sw_estop 都来自 ch9，
+	 * 开跟随就等于按急停，整车立刻禁能；而 0x320 的 bit3 恒为 0，
+	 * 下板永远收不到跟随请求。这个功能在生产路径上不可达，与其留着误导，
+	 * 不如显式关掉：chassis_follow_enabled 恒 0，follow_pid 保留给主机测试。
+	 * 需要跟随时应改用独立通道，并同时给 0x320 分配一个 flag 位。 */
+	chassis_follow_enabled = 0;
 
-	if (key.pause != 0u)
-	{
-#if BOARD_ROLE == BOARD_LOWER
-        /* The original ch7 switch adds spin; ch0/ch1 translation stays active. */
-        chassis_motion.chassis_target_omega = CHASSIS_SPIN_OMEGA_RPS;
-#else
-		chassis_motion.chassis_target_omega = 2.0f * PI; /* 小陀螺优先 */
-#endif
-	}
-	else if (!chassis_follow_enabled)
-	{
-		chassis_motion.chassis_target_omega = 0.0f;
-	}
-	/* 跟随模式下 omega 由主循环中的 follow_pid 写入，此处不赋值 */
+	/* 小陀螺优先于跟随/停车：拨上即按固定角速度自转。 */
+	chassis_set_spin_omega(chassis_spin_requested());
 }

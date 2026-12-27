@@ -7,9 +7,6 @@
 #include "FreeRTOS.h"
 #include "task.h"
 
-static Referee_System_t *referee_instance = NULL;
-static osThreadId referee_task_id = NULL;
-static volatile uint16_t referee_rx_size = 0;
 Referee_System_t referee;
 
 /* CRC8 校验表 */
@@ -93,340 +90,11 @@ void Referee_Init(Referee_System_t *ref, UART_HandleTypeDef *huart, uint8_t fram
     }
 }
 
-void Referee_Register_Task(Referee_System_t *ref, osThreadId task_handle)
-{
-    referee_instance = ref;
-    referee_task_id = task_handle;
+/* 只有裁判系统数据包实际给出的字节数不小于结构体长度时才拷贝。
+ * 否则短包/伪造长度会让 memcpy 读到 Rx_Buffer(256B) 之外。 */
+static void Referee_Copy(void *dst, const uint8_t *src, uint16_t src_len, uint16_t dst_size) {
+    if (src_len >= dst_size) memcpy(dst, src, dst_size);
 }
-
-uint16_t Referee_Get_RxEvent_Size(void)
-{
-    return referee_rx_size;
-}
-
-// void Referee_TIM_1000ms_Alive_PeriodElapsedCallback(Referee_System_t *ref) {
-//     if (ref->Flag == ref->Pre_Flag) {
-//         ref->Referee_Status = Referee_Status_DISABLE;
-//     } else {
-//         ref->Referee_Status = Referee_Status_ENABLE;
-//     }
-//     ref->Pre_Flag = ref->Flag;
-// }
-
-
-/* ============================ UI 缓存构建接口 ============================ */
-
-// void Referee_Set_UI_Change_Flag_Clear(Referee_System_t *ref) {
-//     for (int i = 0; i < 10; i++) {
-//         for (int j = 0; j < 10; j++) {
-//             ref->UI_Change_Flag[i][j] = 0;
-//         }
-//     }
-// }
-
-// struct Struct_Referee_Data_Interaction_Graphic_Config *Referee_Set_UI_Clear(Referee_System_t *ref, uint8_t Layer_Num, uint8_t Graphic_Num) {
-//     struct Struct_Referee_Data_Interaction_Graphic_Config *cfg = &ref->Graphic_Config[Layer_Num][Graphic_Num];
-//     cfg->Index[0] = '0';
-//     cfg->Index[1] = '0' + Layer_Num;
-//     cfg->Index[2] = '0' + Graphic_Num;
-//     cfg->Operation_Enum = Referee_Data_Interaction_Graphic_Operation_DELETE;
-//     ref->UI_Change_Flag[Layer_Num][Graphic_Num] = 0;
-//     return cfg;
-// }
-
-// struct Struct_Referee_Data_Interaction_Graphic_Config *Referee_Set_UI_Line(Referee_System_t *ref, uint8_t Layer_Num, uint8_t Graphic_Num, uint32_t Color, uint32_t Line_Width, uint32_t Start_X, uint32_t Start_Y, uint32_t End_X, uint32_t End_Y) {
-//     struct Struct_Referee_Data_Interaction_Graphic_Config *cfg = &ref->Graphic_Config[Layer_Num][Graphic_Num];
-//     cfg->Index[0] = '0';
-//     cfg->Index[1] = '0' + Layer_Num;
-//     cfg->Index[2] = '0' + Graphic_Num;
-
-//     if (ref->UI_Change_Flag[Layer_Num][Graphic_Num] == 0) {
-//         cfg->Operation_Enum = Referee_Data_Interaction_Graphic_Operation_ADD;
-//         ref->UI_Change_Flag[Layer_Num][Graphic_Num] = 1;
-//     } else {
-//         cfg->Operation_Enum = Referee_Data_Interaction_Graphic_Operation_CHANGE;
-//     }
-
-//     cfg->Type_Enum = Referee_Data_Interaction_Graphic_Type_LINE;
-//     cfg->Layer_Num = Layer_Num;
-//     cfg->Color_Enum = Color;
-//     cfg->Line_Width = Line_Width;
-//     cfg->Start_X = Start_X;
-//     cfg->Start_Y = Start_Y;
-//     cfg->Details_D = End_X;
-//     cfg->Details_E = End_Y;
-//     return cfg;
-// }
-
-// struct Struct_Referee_Data_Interaction_Graphic_Config *Referee_Set_UI_Rectangle(Referee_System_t *ref, uint8_t Layer_Num, uint8_t Graphic_Num, uint32_t Color, uint32_t Line_Width, uint32_t Start_X, uint32_t Start_Y, uint32_t End_X, uint32_t End_Y) {
-//     struct Struct_Referee_Data_Interaction_Graphic_Config *cfg = &ref->Graphic_Config[Layer_Num][Graphic_Num];
-//     cfg->Index[0] = '0';
-//     cfg->Index[1] = '0' + Layer_Num;
-//     cfg->Index[2] = '0' + Graphic_Num;
-
-//     if (ref->UI_Change_Flag[Layer_Num][Graphic_Num] == 0) {
-//         cfg->Operation_Enum = Referee_Data_Interaction_Graphic_Operation_ADD;
-//         ref->UI_Change_Flag[Layer_Num][Graphic_Num] = 1;
-//     } else {
-//         cfg->Operation_Enum = Referee_Data_Interaction_Graphic_Operation_CHANGE;
-//     }
-
-//     cfg->Type_Enum = Referee_Data_Interaction_Graphic_Type_RECTANGLE;
-//     cfg->Layer_Num = Layer_Num;
-//     cfg->Color_Enum = Color;
-//     cfg->Line_Width = Line_Width;
-//     cfg->Start_X = Start_X;
-//     cfg->Start_Y = Start_Y;
-//     cfg->Details_D = End_X;
-//     cfg->Details_E = End_Y;
-//     return cfg;
-// }
-
-// struct Struct_Referee_Data_Interaction_Graphic_Config *Referee_Set_UI_Circle(Referee_System_t *ref, uint8_t Layer_Num, uint8_t Graphic_Num, uint32_t Color, uint32_t Line_Width, uint32_t Center_X, uint32_t Center_Y, uint32_t Radius) {
-//     struct Struct_Referee_Data_Interaction_Graphic_Config *cfg = &ref->Graphic_Config[Layer_Num][Graphic_Num];
-//     cfg->Index[0] = '0';
-//     cfg->Index[1] = '0' + Layer_Num;
-//     cfg->Index[2] = '0' + Graphic_Num;
-
-//     if (ref->UI_Change_Flag[Layer_Num][Graphic_Num] == 0) {
-//         cfg->Operation_Enum = Referee_Data_Interaction_Graphic_Operation_ADD;
-//         ref->UI_Change_Flag[Layer_Num][Graphic_Num] = 1;
-//     } else {
-//         cfg->Operation_Enum = Referee_Data_Interaction_Graphic_Operation_CHANGE;
-//     }
-
-//     cfg->Type_Enum = Referee_Data_Interaction_Graphic_Type_CIRCLE;
-//     cfg->Layer_Num = Layer_Num;
-//     cfg->Color_Enum = Color;
-//     cfg->Line_Width = Line_Width;
-//     cfg->Start_X = Center_X;
-//     cfg->Start_Y = Center_Y;
-//     cfg->Details_C = Radius;
-//     return cfg;
-// }
-
-// struct Struct_Referee_Data_Interaction_Graphic_Config *Referee_Set_UI_Oval(Referee_System_t *ref, uint8_t Layer_Num, uint8_t Graphic_Num, uint32_t Color, uint32_t Line_Width, uint32_t Center_X, uint32_t Center_Y, uint32_t Length_X, uint32_t Length_Y) {
-//     struct Struct_Referee_Data_Interaction_Graphic_Config *cfg = &ref->Graphic_Config[Layer_Num][Graphic_Num];
-//     cfg->Index[0] = '0';
-//     cfg->Index[1] = '0' + Layer_Num;
-//     cfg->Index[2] = '0' + Graphic_Num;
-
-//     if (ref->UI_Change_Flag[Layer_Num][Graphic_Num] == 0) {
-//         cfg->Operation_Enum = Referee_Data_Interaction_Graphic_Operation_ADD;
-//         ref->UI_Change_Flag[Layer_Num][Graphic_Num] = 1;
-//     } else {
-//         cfg->Operation_Enum = Referee_Data_Interaction_Graphic_Operation_CHANGE;
-//     }
-
-//     cfg->Type_Enum = Referee_Data_Interaction_Graphic_Type_OVAL;
-//     cfg->Layer_Num = Layer_Num;
-//     cfg->Color_Enum = Color;
-//     cfg->Line_Width = Line_Width;
-//     cfg->Start_X = Center_X;
-//     cfg->Start_Y = Center_Y;
-//     cfg->Details_D = Length_X;
-//     cfg->Details_E = Length_Y;
-//     return cfg;
-// }
-
-// struct Struct_Referee_Data_Interaction_Graphic_Config *Referee_Set_UI_Arc(Referee_System_t *ref, uint8_t Layer_Num, uint8_t Graphic_Num, uint32_t Color, uint32_t Line_Width, uint32_t Center_X, uint32_t Center_Y, uint32_t Angle_Start, uint32_t Angle_End, uint32_t Length_X, uint32_t Length_Y) {
-//     struct Struct_Referee_Data_Interaction_Graphic_Config *cfg = &ref->Graphic_Config[Layer_Num][Graphic_Num];
-//     cfg->Index[0] = '0';
-//     cfg->Index[1] = '0' + Layer_Num;
-//     cfg->Index[2] = '0' + Graphic_Num;
-
-//     if (ref->UI_Change_Flag[Layer_Num][Graphic_Num] == 0) {
-//         cfg->Operation_Enum = Referee_Data_Interaction_Graphic_Operation_ADD;
-//         ref->UI_Change_Flag[Layer_Num][Graphic_Num] = 1;
-//     } else {
-//         cfg->Operation_Enum = Referee_Data_Interaction_Graphic_Operation_CHANGE;
-//     }
-
-//     cfg->Type_Enum = Referee_Data_Interaction_Graphic_Type_ARC;
-//     cfg->Layer_Num = Layer_Num;
-//     cfg->Color_Enum = Color;
-//     cfg->Line_Width = Line_Width;
-//     cfg->Start_X = Center_X;
-//     cfg->Start_Y = Center_Y;
-//     cfg->Details_A = Angle_Start;
-//     cfg->Details_B = Angle_End;
-//     cfg->Details_D = Length_X;
-//     cfg->Details_E = Length_Y;
-//     return cfg;
-// }
-
-// struct Struct_Referee_Data_Interaction_Graphic_Config *Referee_Set_UI_Float(Referee_System_t *ref, uint8_t Layer_Num, uint8_t Graphic_Num, uint32_t Color, uint32_t Line_Width, uint32_t Start_X, uint32_t Start_Y, uint32_t Font_Width, float Float) {
-//     struct Struct_Referee_Data_Interaction_Graphic_Config *cfg = &ref->Graphic_Config[Layer_Num][Graphic_Num];
-//     cfg->Index[0] = '0';
-//     cfg->Index[1] = '0' + Layer_Num;
-//     cfg->Index[2] = '0' + Graphic_Num;
-
-//     if (ref->UI_Change_Flag[Layer_Num][Graphic_Num] == 0) {
-//         cfg->Operation_Enum = Referee_Data_Interaction_Graphic_Operation_ADD;
-//         ref->UI_Change_Flag[Layer_Num][Graphic_Num] = 1;
-//     } else {
-//         cfg->Operation_Enum = Referee_Data_Interaction_Graphic_Operation_CHANGE;
-//     }
-
-//     cfg->Type_Enum = Referee_Data_Interaction_Graphic_Type_FLOAT;
-//     cfg->Layer_Num = Layer_Num;
-//     cfg->Color_Enum = Color;
-//     cfg->Line_Width = Line_Width;
-//     cfg->Start_X = Start_X;
-//     cfg->Start_Y = Start_Y;
-//     cfg->Details_A = Font_Width;
-//     int32_t *tmp_pointer = (int32_t *) ((uint32_t) cfg + 11);
-//     *tmp_pointer = (int32_t) (Float * 1000.0f);
-//     return cfg;
-// }
-
-// struct Struct_Referee_Data_Interaction_Graphic_Config *Referee_Set_UI_Integer(Referee_System_t *ref, uint8_t Layer_Num, uint8_t Graphic_Num, uint32_t Color, uint32_t Line_Width, uint32_t Start_X, uint32_t Start_Y, uint32_t Font_Width, int32_t Integer) {
-//     struct Struct_Referee_Data_Interaction_Graphic_Config *cfg = &ref->Graphic_Config[Layer_Num][Graphic_Num];
-//     cfg->Index[0] = '0';
-//     cfg->Index[1] = '0' + Layer_Num;
-//     cfg->Index[2] = '0' + Graphic_Num;
-
-//     if (ref->UI_Change_Flag[Layer_Num][Graphic_Num] == 0) {
-//         cfg->Operation_Enum = Referee_Data_Interaction_Graphic_Operation_ADD;
-//         ref->UI_Change_Flag[Layer_Num][Graphic_Num] = 1;
-//     } else {
-//         cfg->Operation_Enum = Referee_Data_Interaction_Graphic_Operation_CHANGE;
-//     }
-
-//     cfg->Type_Enum = Referee_Data_Interaction_Graphic_Type_INTEGER;
-//     cfg->Layer_Num = Layer_Num;
-//     cfg->Color_Enum = Color;
-//     cfg->Line_Width = Line_Width;
-//     cfg->Start_X = Start_X;
-//     cfg->Start_Y = Start_Y;
-//     cfg->Details_A = Font_Width;
-//     int32_t *tmp_pointer = (int32_t *) ((uint32_t) cfg + 11);
-//     *tmp_pointer = Integer;
-//     return cfg;
-// }
-
-// struct Struct_Referee_Data_Interaction_Graphic_Config *Referee_Set_UI_String(Referee_System_t *ref, uint8_t Layer_Num, uint8_t Graphic_Num, uint32_t Color, uint32_t Line_Width, uint32_t Start_X, uint32_t Start_Y, uint32_t Font_Width, uint32_t String_Length) {
-//     struct Struct_Referee_Data_Interaction_Graphic_Config *cfg = &ref->Graphic_Config[Layer_Num][Graphic_Num];
-//     cfg->Index[0] = '0';
-//     cfg->Index[1] = '0' + Layer_Num;
-//     cfg->Index[2] = '0' + Graphic_Num;
-
-//     if (ref->UI_Change_Flag[Layer_Num][Graphic_Num] == 0) {
-//         cfg->Operation_Enum = Referee_Data_Interaction_Graphic_Operation_ADD;
-//         ref->UI_Change_Flag[Layer_Num][Graphic_Num] = 1;
-//     } else {
-//         cfg->Operation_Enum = Referee_Data_Interaction_Graphic_Operation_CHANGE;
-//     }
-
-//     cfg->Type_Enum = Referee_Data_Interaction_Graphic_Type_STRING;
-//     cfg->Layer_Num = Layer_Num;
-//     cfg->Color_Enum = Color;
-//     cfg->Line_Width = Line_Width;
-//     cfg->Start_X = Start_X;
-//     cfg->Start_Y = Start_Y;
-//     cfg->Details_A = Font_Width;
-//     cfg->Details_B = String_Length;
-//     return cfg;
-// }
-
-
-/* ============================ UI 数据发送封装 ============================ */
-
-// static void _Referee_Prepare_Header(Referee_System_t *ref, uint16_t data_length) {
-//     struct Struct_Referee_UART_Data *tx_buf = (struct Struct_Referee_UART_Data *)ref->Tx_Buffer;
-//     tx_buf->Frame_Header = ref->Frame_Header;
-//     tx_buf->Data_Length = data_length;
-//     tx_buf->Sequence = ref->Sequence++;
-//     tx_buf->CRC_8 = Verify_CRC_8((uint8_t *)tx_buf, 4);
-//     tx_buf->Referee_Command_ID = Referee_Command_ID_INTERACTION;
-// }
-
-// static void _Referee_Fill_Interaction_Header(Referee_System_t *ref, uint8_t *data_ptr, uint16_t sub_id) {
-//     uint16_t sender_id = ref->Robot_Status.Robot_ID;
-//     uint16_t receiver_id = sender_id + 0x100;
-//     memcpy(data_ptr, &sub_id, 2);
-//     memcpy(data_ptr + 2, &sender_id, 2);
-//     memcpy(data_ptr + 4, &receiver_id, 2);
-// }
-
-// static void _Referee_Transmit(Referee_System_t *ref) {
-//     struct Struct_Referee_UART_Data *tx_buf = (struct Struct_Referee_UART_Data *)ref->Tx_Buffer;
-//     uint16_t total_len = 9 + tx_buf->Data_Length;
-//     uint16_t crc16 = Verify_CRC_16((uint8_t *)tx_buf, total_len - 2);
-//     memcpy((uint8_t *)tx_buf + total_len - 2, &crc16, 2);
-    
-//     // 使用挂载的 huart 直接发送
-//     HAL_UART_Transmit(ref->huart, (uint8_t *)tx_buf, total_len, 100);
-// }
-
-// void Referee_UART_Send_Interaction_UI_Layer_Delete(Referee_System_t *ref, uint8_t Operation, uint8_t Layer) {
-//     uint16_t biz_len = 6 + 2; 
-//     _Referee_Prepare_Header(ref, biz_len);
-//     struct Struct_Referee_UART_Data *tx_buf = (struct Struct_Referee_UART_Data *)ref->Tx_Buffer;
-//     _Referee_Fill_Interaction_Header(ref, tx_buf->Data, 0x0100);
-//     tx_buf->Data[6] = Operation;
-//     tx_buf->Data[7] = Layer;
-//     _Referee_Transmit(ref);
-// }
-
-// void Referee_UART_Send_Interaction_UI_Graphic_1(Referee_System_t *ref, struct Struct_Referee_Data_Interaction_Graphic_Config *G1) {
-//     uint16_t biz_len = 6 + 15; 
-//     _Referee_Prepare_Header(ref, biz_len);
-//     struct Struct_Referee_UART_Data *tx_buf = (struct Struct_Referee_UART_Data *)ref->Tx_Buffer;
-//     _Referee_Fill_Interaction_Header(ref, tx_buf->Data, 0x0101);
-//     memcpy(tx_buf->Data + 6, G1, 15);
-//     _Referee_Transmit(ref);
-// }
-
-// void Referee_UART_Send_Interaction_UI_Graphic_2(Referee_System_t *ref, struct Struct_Referee_Data_Interaction_Graphic_Config *G1, struct Struct_Referee_Data_Interaction_Graphic_Config *G2) {
-//     uint16_t biz_len = 6 + 15 * 2; 
-//     _Referee_Prepare_Header(ref, biz_len);
-//     struct Struct_Referee_UART_Data *tx_buf = (struct Struct_Referee_UART_Data *)ref->Tx_Buffer;
-//     _Referee_Fill_Interaction_Header(ref, tx_buf->Data, 0x0102);
-//     memcpy(tx_buf->Data + 6, G1, 15);
-//     memcpy(tx_buf->Data + 6 + 15, G2, 15);
-//     _Referee_Transmit(ref);
-// }
-
-// void Referee_UART_Send_Interaction_UI_Graphic_5(Referee_System_t *ref, struct Struct_Referee_Data_Interaction_Graphic_Config *G1, struct Struct_Referee_Data_Interaction_Graphic_Config *G2, struct Struct_Referee_Data_Interaction_Graphic_Config *G3, struct Struct_Referee_Data_Interaction_Graphic_Config *G4, struct Struct_Referee_Data_Interaction_Graphic_Config *G5) {
-//     uint16_t biz_len = 6 + 15 * 5;
-//     _Referee_Prepare_Header(ref, biz_len);
-//     struct Struct_Referee_UART_Data *tx_buf = (struct Struct_Referee_UART_Data *)ref->Tx_Buffer;
-//     _Referee_Fill_Interaction_Header(ref, tx_buf->Data, 0x0103);
-//     memcpy(tx_buf->Data + 6, G1, 15);
-//     memcpy(tx_buf->Data + 6 + 15, G2, 15);
-//     memcpy(tx_buf->Data + 6 + 30, G3, 15);
-//     memcpy(tx_buf->Data + 6 + 45, G4, 15);
-//     memcpy(tx_buf->Data + 6 + 60, G5, 15);
-//     _Referee_Transmit(ref);
-// }
-
-// void Referee_UART_Send_Interaction_UI_Graphic_7(Referee_System_t *ref, struct Struct_Referee_Data_Interaction_Graphic_Config *G1, struct Struct_Referee_Data_Interaction_Graphic_Config *G2, struct Struct_Referee_Data_Interaction_Graphic_Config *G3, struct Struct_Referee_Data_Interaction_Graphic_Config *G4, struct Struct_Referee_Data_Interaction_Graphic_Config *G5, struct Struct_Referee_Data_Interaction_Graphic_Config *G6, struct Struct_Referee_Data_Interaction_Graphic_Config *G7) {
-//     uint16_t biz_len = 6 + 15 * 7;
-//     _Referee_Prepare_Header(ref, biz_len);
-//     struct Struct_Referee_UART_Data *tx_buf = (struct Struct_Referee_UART_Data *)ref->Tx_Buffer;
-//     _Referee_Fill_Interaction_Header(ref, tx_buf->Data, 0x0104);
-//     memcpy(tx_buf->Data + 6, G1, 15);
-//     memcpy(tx_buf->Data + 6 + 15, G2, 15);
-//     memcpy(tx_buf->Data + 6 + 30, G3, 15);
-//     memcpy(tx_buf->Data + 6 + 45, G4, 15);
-//     memcpy(tx_buf->Data + 6 + 60, G5, 15);
-//     memcpy(tx_buf->Data + 6 + 75, G6, 15);
-//     memcpy(tx_buf->Data + 6 + 90, G7, 15);
-//     _Referee_Transmit(ref);
-// }
-
-// void Referee_UART_Send_Interaction_UI_Graphic_String(Referee_System_t *ref, struct Struct_Referee_Data_Interaction_Graphic_Config *GStr, const char *Content) {
-//     uint16_t biz_len = 6 + 15 + 30; 
-//     _Referee_Prepare_Header(ref, biz_len);
-//     struct Struct_Referee_UART_Data *tx_buf = (struct Struct_Referee_UART_Data *)ref->Tx_Buffer;
-//     _Referee_Fill_Interaction_Header(ref, tx_buf->Data, 0x0110);
-//     memcpy(tx_buf->Data + 6, GStr, 15);
-//     uint8_t *str_ptr = tx_buf->Data + 6 + 15;
-//     memset(str_ptr, 0, 30);
-//     strncpy((char *)str_ptr, Content, 30);
-//     _Referee_Transmit(ref);
-// }
 
 /* ============================ 接收回调与解析 ============================ */
 
@@ -442,34 +110,52 @@ static void Referee_Solve_Single_Packet(Referee_System_t *ref, uint8_t *packet_p
     // 根据命令码分发数据到对应的结构体
     switch (tmp_buffer->Referee_Command_ID) {
         case Referee_Command_ID_GAME_STATUS:
-            memcpy(&ref->Game_Status, tmp_buffer->Data, sizeof(struct Struct_Referee_Rx_Data_Game_Status));
+            taskENTER_CRITICAL();
+            Referee_Copy(&ref->Game_Status, tmp_buffer->Data, tmp_buffer->Data_Length,
+                         (uint16_t)sizeof(ref->Game_Status));
+            taskEXIT_CRITICAL();
             break;
         case Referee_Command_ID_GAME_RESULT:
-            memcpy(&ref->Game_Result, tmp_buffer->Data, sizeof(struct Struct_Referee_Rx_Data_Game_Result));
+            Referee_Copy(&ref->Game_Result, tmp_buffer->Data, tmp_buffer->Data_Length,
+                         (uint16_t)sizeof(ref->Game_Result));
             break;
         case Referee_Command_ID_GAME_ROBOT_HP:
-            memcpy(&ref->Game_Robot_HP, tmp_buffer->Data, sizeof(struct Struct_Referee_Rx_Data_Game_Robot_HP));
+            Referee_Copy(&ref->Game_Robot_HP, tmp_buffer->Data, tmp_buffer->Data_Length,
+                         (uint16_t)sizeof(ref->Game_Robot_HP));
             break;
         case Referee_Command_ID_EVENT_SELF_DATA:
-            memcpy(&ref->Event_Self_Data, tmp_buffer->Data, sizeof(struct Struct_Referee_Rx_Data_Event_Self_Data));
+            Referee_Copy(&ref->Event_Self_Data, tmp_buffer->Data, tmp_buffer->Data_Length,
+                         (uint16_t)sizeof(ref->Event_Self_Data));
             break;
         case Referee_Command_ID_ROBOT_STATUS:
-            memcpy(&ref->Robot_Status, tmp_buffer->Data, sizeof(struct Struct_Referee_Rx_Data_Robot_Status));
+            taskENTER_CRITICAL();
+            Referee_Copy(&ref->Robot_Status, tmp_buffer->Data, tmp_buffer->Data_Length,
+                         (uint16_t)sizeof(ref->Robot_Status));
+            taskEXIT_CRITICAL();
             break;
         case Referee_Command_ID_ROBOT_POWER_HEAT:
-            memcpy(&ref->Robot_Power_Heat, tmp_buffer->Data, sizeof(struct Struct_Referee_Rx_Data_Robot_Power_Heat));
+            taskENTER_CRITICAL();
+            Referee_Copy(&ref->Robot_Power_Heat, tmp_buffer->Data, tmp_buffer->Data_Length,
+                         (uint16_t)sizeof(ref->Robot_Power_Heat));
+            taskEXIT_CRITICAL();
             break;
         case Referee_Command_ID_ROBOT_POSITION:
-            memcpy(&ref->Robot_Position, tmp_buffer->Data, sizeof(struct Struct_Referee_Rx_Data_Robot_Position));
+            Referee_Copy(&ref->Robot_Position, tmp_buffer->Data, tmp_buffer->Data_Length,
+                         (uint16_t)sizeof(ref->Robot_Position));
             break;
         case Referee_Command_ID_ROBOT_BUFF:
-            memcpy(&ref->Robot_Buff, tmp_buffer->Data, sizeof(struct Struct_Referee_Rx_Data_Robot_Buff));
+            Referee_Copy(&ref->Robot_Buff, tmp_buffer->Data, tmp_buffer->Data_Length,
+                         (uint16_t)sizeof(ref->Robot_Buff));
             break;
         case Referee_Command_ID_ROBOT_DAMAGE:
-            memcpy(&ref->Robot_Damage, tmp_buffer->Data, sizeof(struct Struct_Referee_Rx_Data_Robot_Damage));
+            Referee_Copy(&ref->Robot_Damage, tmp_buffer->Data, tmp_buffer->Data_Length,
+                         (uint16_t)sizeof(ref->Robot_Damage));
             break;
         case Referee_Command_ID_ROBOT_REMAINING_AMMO:
-            memcpy(&ref->Robot_Remaining_Ammo, tmp_buffer->Data, sizeof(struct Struct_Referee_Rx_Data_Robot_Remaining_Ammo));
+            taskENTER_CRITICAL();
+            Referee_Copy(&ref->Robot_Remaining_Ammo, tmp_buffer->Data, tmp_buffer->Data_Length,
+                         (uint16_t)sizeof(ref->Robot_Remaining_Ammo));
+            taskEXIT_CRITICAL();
             break;
         case Referee_Command_ID_INTERACTION: {
             uint16_t copy_length = tmp_buffer->Data_Length > sizeof(struct Struct_Referee_Rx_Data_Interaction) ? 
@@ -484,6 +170,9 @@ static void Referee_Solve_Single_Packet(Referee_System_t *ref, uint8_t *packet_p
     // 旧实现：仅累计 Flag，Referee_Status 可能长期保持 DISABLE。
     // 每成功解析一包，标记裁判系统在线并增加标志位。
     ref->Referee_Status = Referee_Status_ENABLE;
+
+    // 记录最后有效包时刻，供 Referee_Timeout_Update 掉线检测使用
+    ref->Last_Rx_Tick = HAL_GetTick();
 
     // 每成功解析一包，增加标志位供在线检查使用
     ref->Flag++;
@@ -509,8 +198,14 @@ void Referee_Unpack(Referee_System_t *ref, uint8_t *Rx_Data, uint16_t Length) {
             if (Verify_CRC_8(&Rx_Data[ptr], 4) == Rx_Data[ptr + 4]) {
                 
                 // 3. 计算这一包的理论总长度
-                uint16_t data_len = (Rx_Data[ptr + 2] << 8) | Rx_Data[ptr + 1];
-                uint16_t whole_packet_len = data_len + 9;
+                uint16_t data_len = (uint16_t)((Rx_Data[ptr + 2] << 8) | Rx_Data[ptr + 1]);
+                uint16_t whole_packet_len;
+
+                /* 长度字段是 16 位。超过本次可读长度就必然不可能完整：
+                 * 提前跳过可排除 data_len+9 在 uint16_t 上回绕，
+                 * 也避免用伪造长度去算越界的 CRC。 */
+                if (data_len > Length) { ptr++; continue; }
+                whole_packet_len = (uint16_t)(data_len + 9u);
 
                 // 4. 确保剩余数据长度足够一整包，且进行整包 CRC16 校验
                 if (ptr + whole_packet_len <= Length) {
@@ -533,19 +228,11 @@ void Referee_Unpack(Referee_System_t *ref, uint8_t *Rx_Data, uint16_t Length) {
     }
 }
 
-/**
- * @brief 对外接口：串口空闲中断数据处理与重启（替代原先放在 drv_uart.c 里的回调）
- * @param ref 裁判系统句柄
- * @param Size DMA 接收到的实际数据长度
- */
-// void Referee_UART_RxEventCallback(Referee_System_t *ref, uint16_t Size) {
-//     if (ref == NULL || ref->huart == NULL) return;
-    
-//     // 1. 调用滑窗解包逻辑解析当前这波数据
-//     Referee_Unpack(ref, ref->Rx_Buffer, Size);
-    
-//     // 2. 数据处理完后，重新挂载 DMA 接收准备抓取下一波数据
-//     HAL_UARTEx_ReceiveToIdle_DMA(ref->huart, ref->Rx_Buffer, ref->Rx_Buffer_Length);
-// }
-
-
+void Referee_Timeout_Update(Referee_System_t *ref) {
+    /* 判定逻辑在 referee_timeout.h（与主机测试 stub 共享唯一实现），
+     * 这里只注入固件时间源。DISABLE 后消费者自动走默认值：LOWER 功率
+     * 限制退 60W（chassis_task.c chassis_power_limit 的 use_default 判断），
+     * UPPER 热量停止融合裁判真实热量、沿用本地 Qmax/Qcd（heat_control.c
+     * HeatPredict_Update 的 Referee_Status==ENABLE 闸门）。 */
+    Referee_Timeout_Update_Ticked(ref, HAL_GetTick());
+}

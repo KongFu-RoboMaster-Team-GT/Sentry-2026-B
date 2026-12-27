@@ -33,7 +33,6 @@ extern void MahonyAHRSInit(float Kp, float Ki, float dt, MahonyAHRS *mahony);
 extern void MahonyAHRSUpdateIMU(MahonyAHRS *mahony);
 extern void Get_Angle1(MahonyAHRS *mahony);
 extern void MahonyAHRS_Reset(MahonyAHRS *mahony);
-extern float invsqrt_DSP(float x);
 
 #endif
 //=====================================================================================================

@@ -101,6 +101,8 @@ void Calibrate_BMI088(BMI088_t *BMI088)
 		int16_t bmi088_raw_temp;
 		float gyroMax[3], gyroMin[3];
 		float gNormTemp, gNormMax, gNormMin;
+		uint16_t counter, samples;
+		uint8_t attempt = 0;
 		
 		
 		startTime = DWT_GetTimeline_s();
@@ -108,10 +110,10 @@ void Calibrate_BMI088(BMI088_t *BMI088)
 		{
 			if (DWT_GetTimeline_s() - startTime > 10)
 			{
-				//校准超时
+				//校准超时：三轴各自回落到实测常数，不能都写 [0]
 				BMI088->GyroOffset[0] = GxOFFSET;
-				BMI088->GyroOffset[0] = GxOFFSET;
-				BMI088->GyroOffset[0] = GxOFFSET;
+				BMI088->GyroOffset[1] = GyOFFSET;
+				BMI088->GyroOffset[2] = GzOFFSET;
 				BMI088->gNorm = gNORM;
 				break;
 			}
@@ -122,7 +124,7 @@ void Calibrate_BMI088(BMI088_t *BMI088)
 			BMI088->GyroOffset[1] = 0;
 			BMI088->GyroOffset[2] = 0;
 			
-			for (uint16_t counter = 0; counter < CaliTimes; counter++)
+			for (counter = 0; counter < CaliTimes; counter++)
 			{
 				//三轴加速度
 				BMI088_accel_read_muli_reg(BMI088_ACCEL_XOUT_L, buf, 6);
@@ -168,7 +170,7 @@ void Calibrate_BMI088(BMI088_t *BMI088)
 					//更新最值
 					if (gNormTemp > gNormMax)
 							gNormMax = gNormTemp;
-					if (gNormTemp < gNormMax)
+					if (gNormTemp < gNormMin)
 							gNormMin = gNormTemp;
 					for (uint8_t j = 0; j < 3; j++)
 					{
@@ -190,10 +192,13 @@ void Calibrate_BMI088(BMI088_t *BMI088)
 						break;
 				DWT_Delay(0.0005);
 			}
+				/* 提前 break 时 counter < CaliTimes，必须按实际采样数求均值，
+				 * 否则均值被按 6000 稀释，零偏和 AccelScale 都会系统性偏小。 */
+				samples = (counter == 0u) ? 1u : counter;
 				//取平均值得到计算结果
-				BMI088->gNorm /= (float)CaliTimes;
+				BMI088->gNorm /= (float)samples;
 				for (uint8_t i = 0; i < 3; i++)
-						BMI088->GyroOffset[i] /= (float)CaliTimes;
+						BMI088->GyroOffset[i] /= (float)samples;
 				BMI088_accel_read_muli_reg(BMI088_TEMP_M, buf, 2);
 				bmi088_raw_temp = (int16_t)((buf[0] << 3) | (buf[1] >> 5));
 				if (bmi088_raw_temp > 1023)
@@ -201,14 +206,15 @@ void Calibrate_BMI088(BMI088_t *BMI088)
 				BMI088->TempWhenCali = bmi088_raw_temp * BMI088_TEMP_FACTOR + BMI088_TEMP_OFFSET;
 			
 				caliCount++;
-		}while (gNormDiff > 0.5f ||
+		}while ((gNormDiff > 0.5f ||
 						fabsf(BMI088->gNorm - 9.8f) > 0.5f ||
 						gyroDiff[0] > 0.15f ||
 						gyroDiff[1] > 0.15f ||
 						gyroDiff[2] > 0.15f ||
 						fabsf(BMI088->GyroOffset[0]) > 0.01f ||
-						fabsf(BMI088->GyroOffset[0]) > 0.01f ||
-						fabsf(BMI088->GyroOffset[0]) > 0.01f);
+						fabsf(BMI088->GyroOffset[1]) > 0.01f ||
+						fabsf(BMI088->GyroOffset[2]) > 0.01f) &&
+						(++attempt < 3u));
 		BMI088->AccelScale = 9.81f / BMI088->gNorm;
 		for (uint16_t i = 0; i < acc_CaliTimes; i++)
      {

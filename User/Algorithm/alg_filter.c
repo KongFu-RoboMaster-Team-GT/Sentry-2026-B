@@ -1,48 +1,5 @@
 #include "alg_filter.h"
 
-/*IIR 滤波器*/
-void IIR_Init(IIR_Filter_t *filter, float alpha)
-{
-    filter->alpha = alpha;
-    filter->last_data = 0.0f;
-}
-
-void IIR_Calculate(IIR_Filter_t *filter, float *data)
-{
-    *data = filter->alpha * (*data) + (1.0f - filter->alpha) * filter->last_data;
-    filter->last_data = *data;
-}
-
-void IIR_Clear(IIR_Filter_t *filter)
-{
-    filter->last_data = 0.0f;
-}
-
-/*单维卡尔曼滤波器*/
-void Kalman_Init(Kalman_Filter_t *filter, float a, float b, float h, float q, float r)
-{
-    filter->A = a;
-    filter->B = b;
-    filter->H = h;
-    filter->Q = q;
-    filter->R = r;
-    filter->P = 1.0f; // 初始估计误差协方差
-    filter->Out = 0.0f; // 初始滤波输出
-}
-
-void Kalman_Calculate(Kalman_Filter_t *filter)
-{   
-    // 预测更新
-    filter->Out = filter->A * filter->Out;
-    filter->P_predict = filter->A * filter->P * filter->A + filter->Q;
-
-    // 实际更新
-    float denom = filter->H * filter->P_predict * filter->H + filter->R;
-    filter->G = filter->P_predict * filter->H / denom;
-    filter->Out = filter->Out + filter->G * (filter->Now - filter->H * filter->Out);
-    filter->P = (1.0f - filter->G * filter->H) * filter->P_predict;
-}
-
 /*XYZ三轴卡尔曼滤波器*/
 void XYZ_Kalman_Init(XYZ_Kalman_Filter_t *filter, float a, float b, float h)
 {

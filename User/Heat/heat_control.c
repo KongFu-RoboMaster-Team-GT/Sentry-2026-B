@@ -51,13 +51,27 @@ void HeatPredict_Update(HeatPredict_t* hp, Referee_System_t* ref, float wheel_cu
     const float dt = hp->dt;
     hp->idle_time += dt;
 
+    /* 裁判掉线检测：本函数由射击任务周期调用，裁判断流超过
+     * REFEREE_OFFLINE_TIMEOUT_MS 后 Referee_Status 被置回 DISABLE，
+     * 下面第 1 步的 ENABLE 闸门随即停止融合裁判热量，沿用本地默认。 */
+    Referee_Timeout_Update(ref);
+
     /* ==================================================================
-     * 1. 动态读取裁判系统参数 
+     * 1. 动态读取裁判系统参数
      * ================================================================== */
     uint16_t ref_real_heat = 0;
 
     if (ref != NULL && ref->Referee_Status == Referee_Status_ENABLE)
     {
+        /* 热量上限与冷却速率随等级 / Buff 动态变化，必须跟着裁判系统刷新，
+         * 否则升级后仍按旧上限限速（Buff 全部失效）。 */
+        if (ref->Robot_Status.Booster_Heat_Max > 0u) {
+            hp->Qmax = (float)ref->Robot_Status.Booster_Heat_Max;
+        }
+        if (ref->Robot_Status.Booster_Heat_CD > 0u) {
+            hp->Qcd = (float)ref->Robot_Status.Booster_Heat_CD;
+        }
+
         // 读取裁判系统真实的枪口热量
         if (hp->robot_type == ROBOT_HERO) {
             ref_real_heat = ref->Robot_Power_Heat.shooter_42mm_barrel_heat;
@@ -142,28 +156,60 @@ void HeatPredict_Update(HeatPredict_t* hp, Referee_System_t* ref, float wheel_cu
 
 float HeatPredict_ComputeSafeFireRate(const HeatPredict_t* hp, float desire_rate, float max_rate)
 {
-    const float d = hp->fire_heat;  
+    /* ==================================================================
+     * 热量→射速三段线性映射 (移植自 rm_control HeatLimit::getShootFrequency,
+     * BSD-3-Clause, Copyright (c) 2021, Qiayuan Liao)
+     *
+     * 设余量 room = Qmax - Q，降速区宽度 W = d + Qcd*T_ramp：
+     *   段1 room >= W      : 自由射击 (min(desire, max))
+     *   段2 d <= room < W  : 线性降速，射速从满速线性降到冷却平衡射速 Qcd/d
+     *   段3 room < d       : 停射 (再打一发必超上限)
+     *
+     * 迟滞机制（射击冷却回滞）：段2 的下限取 Qcd/d——该射速恰好抵消冷却，
+     * 热量稳定在阈值附近不再增长，因此不会在"满速↔停射"之间来回振荡，
+     * 等效于在 Qmax-d 处形成天然迟滞区间。
+     * ================================================================== */
+    const float d = hp->fire_heat;  // 每发热量
     const float Q = hp->Qnow;       // 融合了裁判系统与本地预测的最新最优热量
-    const float Qmax = hp->Qmax;    
-    const float a = hp->Qcd;        
-    // 1. 动态余量：根据弹丸类型设置缓冲区
-    // 步兵一发10点，预留1.5发=15点；英雄一发100点，预留105点
-    float safety_margin = (hp->robot_type == ROBOT_HERO) ? 105.0f : 15.0f;
+    const float Qmax = hp->Qmax;
+    const float a = hp->Qcd;        // 冷却速率 (点/秒)
 
-    // 2. 软限速：如果进入危险区，直接降速到刚好抵消冷却的射速，或者停射
-    if (Q >= Qmax - safety_margin) {
-        if (Q >= Qmax - (d * 0.5f)) return 0.0f; // 极度危险，彻底停射
-        return (a / d) * 0.8f; // 仅维持冷却平衡的 80%，极慢射击
+    /* 提前降速时间窗：预留一发弹丸余量 + T_ramp 秒的冷却量开始线性降速。
+     * 17mm (d=10) 约 24~34 点余量，42mm (d=100) 约 124 点余量，
+     * 与旧版 safety_margin (15 / 105) 同量级。 */
+    const float T_ramp = 1.0f;
+    const float W = d + a * T_ramp;
+
+    /* 防御：每发热量为 0（配置错误或异常裁判包）时，r_balance = a/0 会产生
+     * inf/NaN 并沿 PID 一路传成非法电流指令。此时射速不受热量限制。 */
+    if (d <= 0.0f) {
+        float r = desire_rate;
+        if (r > max_rate) r = max_rate;
+        if (r < 0.0f) r = 0.0f;
+        return r;
     }
 
-    // 3. 悲观预测：去掉未来的预测冷却 (a * horizon)，只看当前空间
-    // 这样能有效对冲裁判系统 100ms 离散结算的风险
-    float r_safe = (Qmax - Q - 5.0f) / (d * 0.1f); 
-    
+    /* 段3：剩余热量不足一发，彻底停射 */
+    if (Qmax - Q < d) {
+        return 0.0f;
+    }
+
+    /* 段2：线性降速区，下限为冷却平衡射速 a/d */
+    const float r_balance = a / d;
+    const float room = Qmax - Q;
+    if (room < W) {
+        /* t=0 (room=d) 时降速到 a/d，t=1 (room=W) 时恢复满速 */
+        float t = (room - d) / (W - d);
+        float r = r_balance + t * (max_rate - r_balance);
+        if (r > max_rate) r = max_rate;   /* max_rate < r_balance 时防止超硬件上限 */
+        if (r > desire_rate) r = desire_rate;
+        if (r < 0.0f) r = 0.0f;
+        return r;
+    }
+
+    /* 段1：自由射击区 */
     float r = desire_rate;
-    if (r > r_safe) r = r_safe;
     if (r > max_rate) r = max_rate;
     if (r < 0.0f) r = 0.0f;
-
     return r;
 }
