@@ -21,14 +21,14 @@ typedef struct {
     uint16_t ch3;        // 左摇杆水平 (11 bits)
     uint8_t  sw;         // 挡位切换 (2 bits): 0-C, 1-N, 2-S
     uint8_t  pause;      // 暂停按键 (1 bit)
-    /* FS-i6 四档开关（SBUS CH5~CH8 → 索引 4~7） */
+    /* FS-i6 四个开关（SBUS 索引 6~9） */
     uint8_t  sw_patrol;   // SwA: 巡逻
-    uint8_t  sw_spin;     // SwB: 小陀螺
-    uint8_t  sw_friction; // SwC: 摩擦轮
+    uint8_t  sw_spin;     // SwC 下档小陀螺，上档跟随，中档自由
+    uint8_t  sw_friction; // SwB 下档手动发射（摩擦轮和拨弹）
     uint8_t  sw_estop;    // SwD: 急停
     uint8_t  sw_ch8;      // 调试：ch8 原始电平
-    int16_t  rc6, rc7, rc8, rc9;   // 调试：原始通道值（-1024~1024）
-    uint8_t  btn_l;      // 自定义左键 (1 bit)
+    int16_t  rc6, rc7, rc8, rc9;   // 归一化开关值（-1 / 0 / +1）
+    uint8_t  btn_l;      // 上板为旧按键，下板为 0x320 bit3 跟随请求
     uint8_t  btn_r;      // 自定义右键 (1 bit)
     /* 板间链路 0x320 flags bit4（仅 LOWER 填充）：1 = ch0/ch1 是上板注入的
      * PC 速度；0 = 真实遥控摇杆。VTM 解析不写此位。 */

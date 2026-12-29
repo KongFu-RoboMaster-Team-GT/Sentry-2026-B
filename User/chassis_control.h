@@ -49,7 +49,15 @@ static inline float chassis_follow_control(PID_t *pid, float theta, uint8_t acti
         pid->Target = pid->Now = 0;
         return 0;
     }
-    if (theta * pid->Pre_Target < 0) pid->Integral_Error = 0;
+    /* Do not reverse on a one-count crossing of the +/-180 degree seam.
+     * Keep this hysteresis local to rotation, never alter the XY transform. */
+    if (theta * pid->Pre_Target < 0)
+    {
+        if (control_abs(theta) >= 178.0f && control_abs(pid->Pre_Target) >= 178.0f)
+            theta += (theta < 0.0f) ? 360.0f : -360.0f;
+        else
+            pid->Integral_Error = 0;
+    }
     PID_Set_Values(pid, theta, 0);
     chassis_pid_calculate(pid, &output);
     return output;

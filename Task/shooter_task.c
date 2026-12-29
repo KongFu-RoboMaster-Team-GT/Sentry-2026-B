@@ -23,7 +23,7 @@ static void shooter_jam_heat_reset(void)
 }
 
 /* 拨弹堵转检测 / 反转退弹状态机：NORMAL -> (堵转持续 JAM_MS) -> REVERSE -> (M_MS) -> NORMAL。
- * 任何 shoot_flag==0（SwC 关断 / 急停 / 校准 / 失联 / 未上板）立即回 NORMAL。 */
+ * 任何 shoot_flag==0（SwB 关断 / 急停 / 校准 / 失联 / 未上板）立即回 NORMAL。 */
 static void shooter_jam_update(void)
 {
     if (shooter_control.shoot_flag == 0u)
@@ -98,7 +98,7 @@ void SHOOTER_TASK(void const * argument)
     while(1)
     {
             /* 控制源门控（单点）：键鼠模式已删除，发射请求只剩两条——
-             * 遥控 SwC 总开关与上位机 CMD01 auto_fire，语义见 shooter_gate_update。 */
+             * 遥控 SwB 总开关与上位机 CMD01 auto_fire，语义见 shooter_gate_update。 */
             shooter_gate_update(&shooter_control);
             /* 急停 / 校准 / 上板输入失效：发射机构（摩擦轮+拨弹）一起清零 */
             if (pc_stop_active() || calibrate.flag == 1)
@@ -142,7 +142,7 @@ void SHOOTER_TASK(void const * argument)
                 shooter_control.target_trigger_omega = direction * safe_fire_rate * 60.0f;
             }
 			
-        /* SwC 是发射机构总开关：拨上后摩擦轮与拨弹轮同时进入闭环。
+        /* SwB 是发射机构总开关：拨到下档后摩擦轮与拨弹轮同时进入闭环。
          * 拨弹目标由热控限幅给出；限幅到 0 时必须清积分并输出 0，
          * 否则旧的积分会把电流顶在 Out_Max，热控"停射"指令被抵消。 */
         if (shooter_control.shoot_flag != 0u)
@@ -201,13 +201,17 @@ static void output_map(float *value)
 }
 
 /* 发射门控（单点）。键鼠模式已删除（HEAD ≥ 本次 commit），发射请求只剩两条：
- * 1. 遥控 SwC（发射机构总开关）：拨上即摩擦轮+拨弹一起闭环，持续开火；
+ * 1. 遥控 SwB（发射机构总开关）：拨到下档即摩擦轮+拨弹一起闭环，持续开火；
  * 2. 上位机 CMD01 auto_fire：经 pc_fire_requested()（含 CMD04 急停锁存、
  *    200ms 时效、command_seen 判断）请求射击，遥控档位不再拦截它。
  * SwD 急停优先：任何射击请求都被清零。CMD04 锁存与校准在主循环中统一清零。 */
 static void shooter_gate_update(shooter_control_t *shooter_control)
 {
-    shooter_control->shoot_flag = (key.sw_friction != 0u) || pc_fire_requested();
+    uint8_t manual = (key.sw_friction != 0u);
+#if BOARD_ROLE == BOARD_UPPER
+    manual = manual && board_rc_switches_valid();
+#endif
+    shooter_control->shoot_flag = manual || pc_fire_requested();
     if (rc_estop != 0u)
     {
         shooter_control->shoot_flag = 0u;

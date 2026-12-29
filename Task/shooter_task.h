@@ -35,7 +35,7 @@ typedef struct
 	float target_trigger_omega;
 	float desire_trigger_omega;
 	float max_trigger_omega;
-	uint8_t shoot_flag;		/* 发射机构使能：摩擦轮 + 拨弹轮同时闭环（SwC / 鼠标左键 / CMD01） */
+	uint8_t shoot_flag;		/* 发射机构使能：摩擦轮 + 拨弹轮同时闭环（SwB 下档 / CMD01） */
 	ShooterJamState_e jam_state;	/* 拨弹堵转状态机 */
 	uint16_t jam_timer;		/* 堵转判据持续计数 (ms) */
 	uint16_t reverse_timer;		/* 反转退弹持续计数 (ms) */

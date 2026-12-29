@@ -6,6 +6,7 @@
 #include "control_task.h"
 
 #define BOARD_CHASSIS_INPUT_ID 0x320u
+#define BOARD_CHASSIS_FOLLOW_FLAG (1u << 3)
 #define BOARD_CHASSIS_OMEGA_ID 0x322u
 #define BOARD_YAW_COMMAND_ID 0x321u
 #define BOARD_YAW_FEEDBACK_ID 0x324u
@@ -124,10 +125,15 @@ void BOARD_LINK_TASK(void const *argument);
 void board_link_poll(void);
 uint8_t board_link_receive(uint32_t id, const uint8_t data[8]);
 void board_note_input(void);
-/* CMD05：把 PC 速度转成摇杆通道注入 0x320（仅上板生效，超时自动回落遥控）。
- * wz 走独立的 0x322 角速度帧，下板直接写 chassis_target_omega。 */
-void board_set_pc_velocity(float vx, float vy, float wz);
-/* 下板：取 PC 角速度（新鲜期内有效）。返回 1 表示本次应顶替自转/跟随。 */
+#if BOARD_ROLE == BOARD_UPPER
+/* Only physical receiver frames renew SwB and SwC. */
+void board_note_rc_switches(uint8_t valid);
+uint8_t board_rc_switches_valid(void);
+#endif
+/* CMD05 / v4. Only a fresh, enabled input can be injected into 0x320. */
+uint8_t board_set_pc_velocity(float vx, float vy, float wz, uint32_t received_tick);
+void board_cancel_pc_velocity(void);
+/* LOWER: valid PC yaw rate. The chassis task gives spin priority. */
 uint8_t board_pc_omega_fresh(float *out);
 uint8_t board_motion_enabled(void);
 /* SwD 急停是否当前有效（遥控在线 且 ch9 在急停位）。急停优先于 CMD09 授权；

@@ -63,7 +63,7 @@ void HAL_UART_IRQHandler(UART_HandleTypeDef *u) {}
 volatile uint32_t test_failed_line, test_assertions;
 static uint32_t tick, tx_count, last_id, mailbox_free = 3;
 static CAN_HandleTypeDef *last_bus;
-static uint8_t last_data[8], sent_input[8], sent_yaw[8], sent_chassis[8];
+static uint8_t last_data[8], sent_input[8], sent_yaw[8], sent_chassis[8], sent_omega[8];
 static uint32_t input_tx_count, yaw_tx_count, chassis_tx_count;
 static uint8_t test_mailbox_consumes;
 static uint32_t last_abort_mask;
@@ -89,7 +89,9 @@ static uint8_t test_chassis_spin_loop, spin_sequence;
 static uint32_t spin_steps;
 static uint16_t spin_flags, spin_ch1, spin_encoder;
 static float previous_spin_omega;
-static uint8_t test_power_loop;
+static uint8_t test_power_loop, test_follow_loop;
+static uint32_t follow_steps;
+static void yaw_frame(uint8_t seq, uint8_t enable, uint8_t corrupt);
 static uint32_t power_steps, power_seq, power_fallback_base, power_active_base;
 static uint16_t power_flags, power_ch1;
 static int16_t power_next_speed;
@@ -186,6 +188,8 @@ int HAL_CAN_AddTxMessage(CAN_HandleTypeDef *can, CAN_TxHeaderTypeDef *h, uint8_t
     memcpy(last_data, data, 8); *box = 1u << slot;
     if (can == &hcan1 && h->StdId == BOARD_CHASSIS_INPUT_ID)
     { memcpy(sent_input, data, 8); ++input_tx_count; }
+    if (can == &hcan1 && h->StdId == BOARD_CHASSIS_OMEGA_ID)
+        memcpy(sent_omega, data, 8);
     if (can == &hcan1 && h->StdId == BOARD_YAW_COMMAND_ID)
     { memcpy(sent_yaw, data, 8); ++yaw_tx_count; }
     if (can == &hcan2 && h->StdId == 0x200)
@@ -418,7 +422,7 @@ void osDelayUntil(uint32_t *wake, uint32_t period)
         if (spin_steps <= 900)
         {
             CHECK(!lower_diag.idle_latched && !lower_diag.braking);
-            CHECK(!chassis_follow_enabled); /* Follow is disabled for good (see chassis_task.c). */
+            CHECK(!chassis_follow_enabled && follow_pid.Integral_Error == 0); /* Spin wins. */
             CHECK(control_abs(chassis_motion.gimbal_target_vx - forward) < 0.00001f);
             if (spin_steps == 900)
             {
@@ -450,7 +454,7 @@ void osDelayUntil(uint32_t *wake, uint32_t period)
             CHECK(chassis_motion.chassis_target_omega == CHASSIS_SPIN_OMEGA_RPS);
             CHECK(!lower_diag.idle_latched); /* Centered sticks still spin. */
             /* Inspect the CAN frame after mapping and power limiting, with
-             * stationary simulated wheels. SwB must not reproduce forward. */
+             * stationary simulated wheels. SwC spin must not reproduce forward. */
             CHECK(get16(sent_chassis) > 0);
             for (i = 1; i < 4; ++i)
             {
@@ -501,6 +505,81 @@ void osDelayUntil(uint32_t *wake, uint32_t period)
         feedback_yaw_ecd(spin_encoder);
         if (spin_steps % 10 == 0)
             input_frame_xy(++spin_sequence, spin_flags, 0, 1024, spin_ch1);
+    }
+    if (test_follow_loop)
+    {
+        uint8_t i;
+        uint16_t flags = 0x0808u, forward = 1024;
+        uint16_t ecd = CHASSIS_YAW_ZERO_ECD + 2048;
+        ++follow_steps;
+        CHECK(period == 1);
+        /* Check the previous 1 ms cycle, then send the next pair of
+         * command frames and CAN2 feedback to the live chassis task. */
+        switch (follow_steps)
+        {
+        case 1:
+            CHECK(!chassis_follow_enabled && chassis_omega_applied == 0);
+            ecd = 0x0883; /* Measured left turn. No stick input. */
+            break;
+        case 2:
+            CHECK(chassis_follow_enabled && !lower_diag.idle_latched);
+            CHECK(chassis_motion.chassis_target_omega > 0 && chassis_motion.theta > 89);
+            CHECK(chassis_motion.chassis_target_vx == 0 && chassis_motion.chassis_target_vy == 0);
+            for (i = 0; i < 4; ++i) CHECK(get16(sent_chassis + 2 * i) < 0);
+            ecd = CHASSIS_YAW_ZERO_ECD;
+            break;
+        case 3:
+            CHECK(chassis_follow_enabled && lower_diag.idle_latched);
+            CHECK(chassis_omega_applied == 0 && follow_pid.Integral_Error == 0);
+            ecd = 6292; /* Right turn across encoder zero. */
+            break;
+        case 4:
+            CHECK(chassis_follow_enabled && chassis_motion.chassis_target_omega < 0);
+            for (i = 0; i < 4; ++i) CHECK(get16(sent_chassis + 2 * i) > 0);
+            break; /* Expire yaw motor data below. */
+        case 5:
+            CHECK(!chassis_follow_enabled && chassis_omega_applied == 0);
+            CHECK(follow_pid.Integral_Error == 0 && lower_diag.idle_latched);
+            for (i = 0; i < 4; ++i) CHECK(get16(sent_chassis + 2 * i) == 0);
+            break; /* 0x321 disabled below. */
+        case 6:
+            CHECK(!chassis_follow_enabled && chassis_motion.chassis_target_omega == 0);
+            forward = 1354;
+            break;
+        case 7:
+            CHECK(chassis_follow_enabled && chassis_motion.chassis_target_omega > 0);
+            CHECK(chassis_motion.chassis_target_vx == 0 && chassis_motion.chassis_target_vy > 0);
+            flags = 0x0800u; /* Free, even with a 90 degree offset. */
+            break;
+        case 8:
+            CHECK(!chassis_follow_enabled && chassis_omega_applied == 0);
+            CHECK(follow_pid.Integral_Error == 0);
+            flags = 0x0818u; /* Conflicting PC and follow bits. */
+            break;
+        case 9:
+            CHECK(!chassis_follow_enabled && chassis_motion.chassis_target_omega == 0);
+            break;
+        case 10:
+            CHECK(chassis_follow_enabled && chassis_omega_applied > 0);
+            gimbal_vx_applied = 0.10f; /* Release the stick mid-turn. */
+            break;
+        case 11:
+            CHECK(chassis_follow_enabled && chassis_omega_applied > 0);
+            CHECK(control_abs(gimbal_vx_applied - (0.10f - CHASSIS_RC_STOP_DECEL_MPS2 * 0.001f)) < 0.00001f);
+            flags = 0x0008u; /* Disable while still misaligned. */
+            break;
+        case 12:
+            CHECK(!chassis_follow_enabled && chassis_omega_applied == 0);
+            for (i = 0; i < 4; ++i) CHECK(get16(sent_chassis + 2 * i) == 0);
+            test_done();
+            break;
+        }
+        for (i = 0; i < 4; ++i) feedback(&hcan2, 0x201 + i, 0);
+        feedback_yaw_ecd(ecd);
+        if (follow_steps == 4) feedback_tick[4] = tick - BOARD_MOTOR_TIMEOUT_MS - 1u;
+        yaw_frame((uint8_t)(last_yaw_sequence + 1u), follow_steps != 5, 0);
+        input_frame_xy((uint8_t)++power_seq, flags, 0, 1024, forward);
+        return;
     }
     if (test_power_loop)
     {
@@ -636,7 +715,13 @@ void osDelayUntil(uint32_t *wake, uint32_t period)
             CHECK(lower_diag.power_limit_source == 1 && lower_diag.power_limit_w == 60);
             CHECK(lower_diag.power_limit_fallback_count == power_fallback_base + 2);
         }
-        if (power_steps == 1124) test_done();
+        if (power_steps == 1124)
+        {
+            test_power_loop = 0;
+            test_follow_loop = 1;
+            input_frame_xy((uint8_t)++power_seq, 0, 0, 1024, 1024);
+            return;
+        }
         power_prev_scale = lower_diag.power_limit_scale;
         /* Forward in CAN ID order: +--+. */
         feedback(&hcan2, 0x201, power_next_speed);
@@ -651,11 +736,13 @@ void osDelayUntil(uint32_t *wake, uint32_t period)
 #if BOARD_ROLE == BOARD_UPPER
     if (test_jam_loop)
     {
+        board_note_rc_switches(1u);
         test_jam_hook();
         return;
     }
     if (test_shooter_loop)
     {
+        board_note_rc_switches(1u);
         ++shooter_steps;
         CHECK(last_bus == &hcan1 && last_id == 0x200);
         CHECK(get16(last_data + 6) == 0);
@@ -673,11 +760,7 @@ void osDelayUntil(uint32_t *wake, uint32_t period)
             test_probe_trigger = (uint32_t)(int16_t)get16(last_data + 4);
             CHECK(get16(last_data) < 0 && get16(last_data + 2) > 0 && get16(last_data + 4) > 0);
         }
-        /* SwC(ch8)=发射机构总开关：拨上后摩擦轮与拨弹一起闭环。
-         * 场景：step1 关（零输出）→ step1 末拨上 → step2 起三路饱和输出；
-         * step3 末拉起校准 → step4 急停清零 → step4 末恢复，step5 起持续输出。 */
-        /* SwC=发射机构总开关：测试直接写 key.sw_friction（rc_control 读的是
-         * 解析后的 key，不是 rc_ctrl 原始帧）。 */
+        /* SwB manual request from step 2, calibration inhibits it on step 4. */
         if (shooter_steps == 1) key.sw_friction = 1;
         if (shooter_steps == 2)
         {
@@ -1086,12 +1169,12 @@ void osDelayUntil(uint32_t *wake, uint32_t period)
     }
 #endif
 }
-static void receiver_frame(uint16_t mode_raw, uint16_t fire_raw)
+static void receiver_frame(uint16_t mode_raw, uint16_t swb, uint16_t swc, uint8_t length, uint8_t flags)
 {
     uint8_t *frame = sbus_rx_buf[rc_rx_buf_index];
     uint16_t channels[10], channel, bit;
     for (channel = 0; channel < 10; ++channel) channels[channel] = 1024;
-    channels[6] = mode_raw; channels[8] = fire_raw;
+    channels[6] = mode_raw; channels[7] = swb; channels[8] = swc;
     memset(frame, 0, SBUS_RX_BUF_NUM); frame[0] = 0x0F;
     for (channel = 0; channel < 10; ++channel)
         for (bit = 0; bit < 11; ++bit)
@@ -1100,7 +1183,8 @@ static void receiver_frame(uint16_t mode_raw, uint16_t fire_raw)
                 uint16_t offset = channel * 11 + bit;
                 frame[1 + offset / 8] |= (1u << (offset % 8));
             }
-    test_uart_idle = 1; test_dma_remaining = SBUS_RX_BUF_NUM - 25;
+    frame[RC_SBUS_FLAGS_INDEX] = flags;
+    test_uart_idle = 1; test_dma_remaining = SBUS_RX_BUF_NUM - length;
     RC_USART3_IRQHandler();
 }
 #if BOARD_ROLE == BOARD_LOWER
@@ -1236,7 +1320,7 @@ static void test_heat_ramp(void)
 /* 拨弹堵转反转退弹：真实 SHOOTER_TASK 循环驱动（osDelayUntil 钩子逐步推进）。
  * 场景：正常射弹（热量机进 PRECHECK，无热量增长）→ 堵转 150ms（电流超限、
  * 转速 0）→ 进入反转（输出 -2000、热量检测被屏蔽不虚增）→ 反转 300ms 后回
- * NORMAL 重新正转 → 反转中关 SwC 立即退出并清零输出。 */
+ * NORMAL 重新正转 → 反转中关 SwB 立即退出并清零输出。 */
 static void test_jam_hook(void)
 {
     ++jam_steps;
@@ -1310,7 +1394,7 @@ static void test_jam_hook(void)
     else if (jam_steps == 481)
     {
         CHECK(hp.state == HEAT_PRECHECK && hp.Qnow == 0.0f);
-        /* 关断打断路径：反转中关 SwC，退出反转时热控状态机同样复位 */
+        /* 关断打断路径：反转中关 SwB，退出反转时热控状态机同样复位 */
         shooter_control.jam_state = SHOOTER_TRIGGER_REVERSE;
         shooter_control.reverse_timer = 0;
         feedback_trigger(0, 0); /* 关断后反转电流消失 = 电流回落（旧缺陷触发条件） */
@@ -1333,7 +1417,7 @@ static void test_jam_hook(void)
         /* 结束：链回常规 shooter 场景测试（模式同 shooter 钩子 207 步后的接力） */
         test_jam_loop = 0;
         feedback(&hcan1, 0x201, 0); feedback(&hcan1, 0x202, 0); feedback(&hcan1, 0x203, 0);
-        key.sw = 0; rc_ctrl.rc.ch[8] = 0; key.sw_friction = 0;
+        key.sw = 0; rc_ctrl.rc.ch[7] = 0; key.sw_friction = 0;
         board_note_input(); test_shooter_loop = 1;
         SHOOTER_TASK(0);
     }
@@ -1351,7 +1435,7 @@ void test_main(void)
     test_heat_ramp();
 #endif
     tick = 1000;
-    CHECK(board_diag.role == BOARD_ROLE && board_diag.protocol_version == 3);
+    CHECK(board_diag.role == BOARD_ROLE && board_diag.protocol_version == 4);
     /* CMD09 自主授权（无遥控也能执行 PC 速度）+ CMD10 板载 IMU 快照。 */
     {
         static const uint8_t autonomy_on[]  = {0xAA, 0x55, 9, 1, 1, 0x0B};
@@ -1653,9 +1737,9 @@ void test_main(void)
     CHECK(control_encoder_yaw(6292, CHASSIS_YAW_ZERO_ECD, CHASSIS_YAW_ECD_SIGN) == -90);
     CHECK(control_encoder_yaw(2, 8190, 1) < 1.0f && control_encoder_yaw(2, 8190, 1) > 0);
     CHECK(!board_motion_enabled());
-    receiver_frame(364, 1024); CHECK(rc_ctrl.rc.ch[6] == 0 && key.sw == 0);
-    receiver_frame(1811, 240); CHECK(rc_ctrl.rc.ch[6] == 1 && key.sw == 0 && rc_ctrl.rc.ch[8] == -1);
-    receiver_frame(240, 1811); CHECK(rc_ctrl.rc.ch[6] == -1 && key.sw == 1 && rc_ctrl.rc.ch[8] == 1);
+    receiver_frame(364, 240, 1024, 25, 0); CHECK(rc_ctrl.rc.ch[6] == 0 && key.sw == 0);
+    receiver_frame(1811, 240, 240, 25, 0); CHECK(rc_ctrl.rc.ch[6] == 1 && key.sw == 0 && rc_ctrl.rc.ch[8] == -1);
+    receiver_frame(240, 240, 1811, 25, 0); CHECK(rc_ctrl.rc.ch[6] == -1 && key.sw == 1 && rc_ctrl.rc.ch[8] == 1);
 #if BOARD_ROLE == BOARD_UPPER
     CHECK(board_motion_enabled());
     CAN_cmd_pitch(500);
@@ -1677,10 +1761,8 @@ void test_main(void)
     test_can1.ESR = 0; hcan1.ErrorCode = 0;
     CHECK(input_tx_count == 1 && yaw_tx_count == 1);
     CHECK(get16(sent_input) == 1354 && get16(sent_input + 2) == 800);
-    /* SwA 已改上板巡逻开关、ch9 已改急停：sw(bit0)/btn_l(bit3) 不再下传，
-     * 组帧时强制为 0（见 board_link.c 的 flags 注释）。
-     * bit4~9（键鼠 WASD/Shift/F）已删除：恒发 0，帧布局与协议版本不变。 */
-    CHECK(((uint16_t)get16(sent_input + 4) & 0x0FFFu) == 0x0C04u);
+    /* Neither btn_l nor pause may select rotation during calibration. */
+    CHECK(((uint16_t)get16(sent_input + 4) & 0x0FFFu) == 0x0C00u);
     CHECK(get16(sent_yaw) == -500 && sent_yaw[2] == 1);
     tick = 1001; board_link_poll(); CHECK(input_tx_count == 1 && yaw_tx_count == 1);
     tick = 1002; board_link_poll(); CHECK(input_tx_count == 1 && yaw_tx_count == 2);
@@ -1724,7 +1806,7 @@ void test_main(void)
         test_mailbox_consumes = 0; test_can1.TSR = CAN_TSR_TME;
     }
     {
-        uint8_t d[8] = {3, 1, 0, 0x4C, 0x4F, 0x57, 0, 0};
+        uint8_t d[8] = {BOARD_PROTOCOL_VERSION, 1, 0, 0x4C, 0x4F, 0x57, 0, 0};
         d[7] = checksum(d); board_link_receive(BOARD_STATUS_ID, d);
         CHECK(board_lower_online() && board_remote_motor_mask == 0);
     }
@@ -1910,7 +1992,7 @@ void test_main(void)
 
         /* 5) 守护生效时 PC 速度注入不受影响（摇杆中位时自主导航照常注入） */
         key.ch0 = 1024; key.ch1 = 1024; board_note_input();
-        board_set_pc_velocity(0.20f, 0.0f, 0.0f);
+        CHECK(board_set_pc_velocity(0.20f, 0.0f, 0.0f, tick));
         usbreceive(guard_on, sizeof(guard_on));
         CHECK(board_rc_guard_active() == 1u);
         before = input_tx_count;
@@ -1923,10 +2005,70 @@ void test_main(void)
         key.ch0 = saved_ch0; key.ch1 = saved_ch1;
     }
 
-    tick = 3000; key.sw = 1; key.ch2 = key.ch3 = 1024;
+    /* Decode both accepted lengths through the real UART handler. */
+    {
+        uint8_t format, fire, mode;
+        const uint16_t raw[3] = {240, 1024, 1811};
+        const uint16_t expected[3] = {0x0808u, 0x0800u, 0x0804u};
+        tick += PC_COMMAND_TIMEOUT_MS + 1u;
+        calibrate.flag = 0;
+        for (format = 0; format < 2; ++format)
+        for (fire = 0; fire < 2; ++fire)
+        for (mode = 0; mode < 3; ++mode)
+        {
+            tick += BOARD_CHASSIS_INPUT_PERIOD_MS;
+            receiver_frame(240, fire ? 1811 : 240, raw[mode], format ? RC_FRAME_LENGTH_DBUS : 25, 0);
+            CHECK(key.sw_friction == fire && key.sw_spin == (mode == 2));
+            CHECK(key.rc8 == (int16_t)(mode - 1) && key.pause == key.sw_spin);
+            board_link_poll();
+            CHECK(((uint16_t)get16(sent_input + 4) & 0x081Cu) == expected[mode]);
+            test_shooter_gate_update(&shooter_control);
+            CHECK(shooter_control.shoot_flag == fire);
+        }
+        /* Tolerate endpoint jitter, ignore VTM pause and btn_l. */
+        tick += BOARD_CHASSIS_INPUT_PERIOD_MS;
+        receiver_frame(240, 1788, 266, 25, 0);
+        key.pause = key.btn_l = 1;
+        board_link_poll();
+        CHECK(key.sw_friction && (get16(sent_input + 4) & 0x080Cu) == 0x0808u);
+        tick += BOARD_CHASSIS_INPUT_PERIOD_MS;
+        key.sw_estop = 1;
+        board_link_poll();
+        CHECK((get16(sent_input + 4) & 0x080Cu) == 0);
+        test_shooter_gate_update(&shooter_control); CHECK(!shooter_control.shoot_flag);
+        tick += BOARD_CHASSIS_INPUT_PERIOD_MS;
+        receiver_frame(1811, 240, 240, 25, 0);
+        board_link_poll();
+        CHECK(key.sw_patrol && !(get16(sent_input + 4) & BOARD_CHASSIS_FOLLOW_FLAG));
+        tick += BOARD_CHASSIS_INPUT_PERIOD_MS;
+        receiver_frame(240, 240, 240, 25, 0);
+        CHECK(board_set_pc_velocity(0.20f, 0.0f, 0.0f, tick));
+        board_link_poll();
+        CHECK((get16(sent_input + 4) & 0x001Cu) == 0x0010u);
+        tick += PC_COMMAND_TIMEOUT_MS + 1u;
+        board_set_autonomy(1);
+        receiver_frame(240, 1811, 1811, 25, 0);
+        board_link_poll();
+        CHECK((get16(sent_input + 4) & 0x080Cu) == 0x0804u);
+        tick += BOARD_RC_TIMEOUT_MS + 1u;
+        board_note_input(); /* VTM cannot prolong physical switches. */
+        board_link_poll();
+        CHECK(!board_rc_switches_valid() && (get16(sent_input + 4) & 0x080Cu) == 0x0800u);
+        test_shooter_gate_update(&shooter_control); CHECK(!shooter_control.shoot_flag);
+        tick += BOARD_CHASSIS_INPUT_PERIOD_MS;
+        receiver_frame(240, 1811, 240, 25, 0);
+        receiver_frame(240, 1811, 240, 25, RC_SBUS_FLAG_FAILSAFE);
+        board_link_poll();
+        CHECK(!board_rc_switches_valid() && !key.sw_friction && !key.sw_spin);
+        CHECK((get16(sent_input + 4) & 0x080Cu) == 0x0800u);
+        board_set_autonomy(0);
+    }
+    tick = 3000;
+    receiver_frame(240, 240, 1024, 25, 0);
+    key.ch0 = 1354; key.ch1 = 800; /* Nonzero translation for the yaw guard test. */
     calibrate.flag = 0; mahony.YAW = 179; mahony.PITCH = 0;
     mahony.g_smc[0] = mahony.g_smc[1] = mahony.g_smc[2] = 0;
-    key.sw = 0; rc_ctrl.rc.ch[8] = 0; key.sw_friction = 0;
+    key.sw = 0; key.sw_friction = 0;
     /* 拨弹场景前清零三路电机反馈，保证摩擦轮/拨弹从静止起动、且无发弹热量注入 */
     feedback(&hcan1, 0x201, 0); feedback(&hcan1, 0x202, 0); feedback(&hcan1, 0x203, 0);
     /* 先跑拨弹堵转反转退弹场景（test_jam_loop 驱动），结束后由钩子链回常规 shooter 场景 */
@@ -1952,7 +2094,7 @@ void test_main(void)
         CHECK(board_diag.chassis_reject_reason == BOARD_CHASSIS_BAD_VERSION && !board_motion_enabled());
     }
     input_frame(1, 0x0FCD, 0); CHECK(board_motion_enabled() && !board_yaw_enabled());
-    CHECK(board_diag.chassis_reject_reason == BOARD_CHASSIS_ACCEPTED && board_diag.chassis_rx_version == 3);
+    CHECK(board_diag.chassis_reject_reason == BOARD_CHASSIS_ACCEPTED && board_diag.chassis_rx_version == 4);
     CHECK(board_prepare_chassis_input());
     CHECK(lower_diag.input_reason == 0 && lower_diag.input_age_ms == 0);
     CHECK(lower_diag.ch0 == 1354 && lower_diag.ch1 == 1024 && lower_diag.mode == 1);
@@ -2031,6 +2173,30 @@ void test_main(void)
         CHECK(chassis_follow_control(&pid, 30, 0) == 0 && pid.Integral_Error == 0);
         (void)chassis_follow_control(&pid, 30, 1);
         CHECK(chassis_follow_control(&pid, -3, 1) < 0 && pid.Integral_Error < 0);
+        CHECK(chassis_follow_control(&pid, 179.95f, 1) == FOLLOW_OUT_MAX);
+        CHECK(chassis_follow_control(&pid, -179.95f, 1) == FOLLOW_OUT_MAX);
+        CHECK(chassis_follow_control(&pid, -175, 1) == -FOLLOW_OUT_MAX);
+        CHECK(chassis_follow_control(&pid, -179.95f, 1) == -FOLLOW_OUT_MAX);
+        CHECK(chassis_follow_control(&pid, 179.95f, 1) == -FOLLOW_OUT_MAX);
+        CHECK(chassis_follow_control(&pid, FOLLOW_DEAD_ZONE, 1) == 0);
+        CHECK(pid.Out_Max == FOLLOW_OUT_MAX && FOLLOW_OUT_MAX * 57.29578f > YAW_RC_MAX_RATE_DPS);
+        /* An ideal chassis following the ramped command must close either
+         * sign of a 90 degree step, then settle without hunting. */
+        {
+            int direction;
+            for (direction = -1; direction <= 1; direction += 2)
+            {
+                float angle = direction * 90.0f, rate = 0;
+                for (i = 0; i < 2000; ++i)
+                {
+                    out = chassis_follow_control(&pid, angle, 1);
+                    rate = control_slew(out, rate, CHASSIS_ANGULAR_ACCEL_RPS2 * 0.001f);
+                    angle -= rate * 0.05729578f;
+                    CHECK(direction * angle >= 0 && control_abs(rate) <= FOLLOW_OUT_MAX);
+                }
+                CHECK(control_abs(angle) <= FOLLOW_DEAD_ZONE && rate == 0);
+            }
+        }
 
         CHECK(chassis_rc_axis(1024) == 0 && chassis_rc_axis(1044) == 0 && chassis_rc_axis(1004) == 0);
         CHECK(chassis_rc_axis(1045) > 0 && chassis_rc_axis(1045) < 0.002f);
@@ -2144,6 +2310,7 @@ void test_main(void)
         float expected_y[4] = {-0.2f, 0.5f, -0.5f, 0.2f};
         key.pc_vel = 1;
         key.pc_vel_gimbal = 1;
+        slew_in_body_frame = 0; /* Seed the test state in the gimbal frame. */
         chassis_motion.gimbal_target_vx = 0.5f;
         chassis_motion.gimbal_target_vy = -0.2f;
         gimbal_vx_applied = 0.5f; gimbal_vy_applied = -0.2f;
@@ -2156,6 +2323,29 @@ void test_main(void)
         }
         key.pc_vel = key.pc_vel_gimbal = 0;
         gimbal_vx_applied = gimbal_vy_applied = chassis_omega_applied = 0;
+    }
+    /* Body x -> gimbal -y at theta=+90, then release to RC.
+     * The existing physical x velocity must not jump to body y. */
+    {
+        key.pc_vel = 1; key.pc_vel_gimbal = 0;
+        slew_in_body_frame = 1;
+        gimbal_vx_applied = 3.0f; gimbal_vy_applied = 0;
+        chassis_motion.gimbal_target_vx = chassis_motion.gimbal_target_vy = 0;
+        chassis_motion.chassis_target_omega = 0;
+        key.pc_vel = 0;
+        gimbal_coordinate_resolution(90, &chassis_motion);
+        CHECK(control_abs(chassis_motion.chassis_target_vx - 2.997f) < 0.00001f);
+        CHECK(chassis_motion.chassis_target_vy == 0);
+        key.pc_vel = 1;
+        gimbal_coordinate_resolution(90, &chassis_motion);
+        CHECK(control_abs(chassis_motion.chassis_target_vx - 2.9955f) < 0.00001f);
+        CHECK(chassis_motion.chassis_target_vy == 0);
+        key.pc_vel_gimbal = 1;
+        gimbal_coordinate_resolution(90, &chassis_motion);
+        CHECK(control_abs(chassis_motion.chassis_target_vx - 2.994f) < 0.00001f);
+        CHECK(chassis_motion.chassis_target_vy == 0);
+        key.pc_vel = key.pc_vel_gimbal = 0;
+        gimbal_vx_applied = gimbal_vy_applied = 0;
     }
     /* LOWER: manual neutral must shorten the stop ramp without changing
      * the direction of travel, crossing zero, or accelerating faster. */

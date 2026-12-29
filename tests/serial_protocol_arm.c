@@ -98,8 +98,8 @@ static void test_serial_protocol(void)
     CHECK(!pc_tx_peek(&p,&len)); CHECK(usbreceive(stop_off,6));
     CHECK(!pc_stop_active() && !pc_fire_requested() && !pc_tx_peek(&p,&len));
 #if BOARD_ROLE == BOARD_UPPER
-    /* 键鼠模式已删除：发射请求只剩 SwC 与 CMD01 auto_fire（shooter_gate_update）。
-     * CMD01 fire 在新鲜期内生效，超时后自动失效；SwC 关断时 CMD01 独立生效。 */
+    /* 键鼠模式已删除：发射请求只剩 SwB 与 CMD01 auto_fire（shooter_gate_update）。
+     * CMD01 fire 在新鲜期内生效，超时后自动失效；SwB 关断时 CMD01 独立生效。 */
     key.sw_friction = 0;
     usbreceive(aim_example,14);
     test_shooter_gate_update(&shooter_control); CHECK(shooter_control.shoot_flag == 1);
@@ -109,10 +109,17 @@ static void test_serial_protocol(void)
     rc_estop = 1u;
     test_shooter_gate_update(&shooter_control); CHECK(shooter_control.shoot_flag == 0);
     rc_estop = 0u;
-    /* SwC 总开关：无需 CMD01 也持续开火 */
+    /* SwB must work by itself after CMD01 expires, and must time out
+     * even if the PC continues to authorize autonomous motion. */
+    tick += PC_COMMAND_TIMEOUT_MS + 1u;
+    CHECK(!pc_fire_requested());
     key.sw_friction = 1;
+    board_note_rc_switches(1u);
     test_shooter_gate_update(&shooter_control); CHECK(shooter_control.shoot_flag == 1);
+    tick += BOARD_RC_TIMEOUT_MS + 1u;
+    test_shooter_gate_update(&shooter_control); CHECK(shooter_control.shoot_flag == 0);
     key.sw_friction = 0;
+    board_note_rc_switches(0u);
 #endif
     serial_reset();
     /* An ISR copy remains valid after USB overwrites its original buffer. */

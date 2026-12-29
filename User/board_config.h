@@ -15,7 +15,8 @@
 #define BOARD_LINK_TIMEOUT_MS 100u
 #define BOARD_RC_TIMEOUT_MS 100u
 #define BOARD_MOTOR_TIMEOUT_MS 100u
-#define BOARD_PROTOCOL_VERSION 3u
+/* Paired upgrade: v3 bit4 used the RC scale. Never decode it as v4. */
+#define BOARD_PROTOCOL_VERSION 4u
 #define BOARD_CHASSIS_INPUT_PERIOD_MS 10u
 #define BOARD_YAW_PERIOD_MS 2u
 #define BOARD_STATUS_PERIOD_MS 20u

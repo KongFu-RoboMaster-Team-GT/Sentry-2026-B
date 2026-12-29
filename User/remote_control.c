@@ -129,32 +129,19 @@ void rc_snapshot_usart3_status(void)
 //     return (int16_t)RC_CH_VALUE_OFFSET;
 // }
 
-static void dbus_to_rc(volatile const uint8_t *dbus_buf, RC_ctrl_t *rc_ctrl)
+/* The two accepted frame lengths carry the same packed channels here.
+ * The transmitter's end positions are near 240 and 1811. Use a band
+ * around each end so a few counts of jitter cannot toggle the mode.
+ * At the midpoint or a missing (rail) value default to off/free. */
+static int16_t rc_switch_position(uint16_t raw)
 {
-    if (dbus_buf == NULL || rc_ctrl == NULL)
-    {
-        return;
-    }
-
-    /* 先给所有通道一个安全默认值（防止主控用到未解出的通道时一直为 0） */
-    for (uint8_t i = 0; i < 10; i++)
-    {
-        rc_ctrl->rc.ch[i] = (int16_t)RC_CH_VALUE_OFFSET;
-    }
-		/* 拨杆从左往右分别为 1 2 3 4 */
-	    rc_ctrl->rc.ch[0] = (((dbus_buf[1] | dbus_buf[2] << 8) & 0x07FF) - Rocker_Mid); // 右侧摇杆左右
-		rc_ctrl->rc.ch[1] = (((dbus_buf[2] >> 3 | dbus_buf[3] << 5) & 0x07FF) - Rocker_Mid); // 右侧摇杆上下
-		rc_ctrl->rc.ch[2] = (((dbus_buf[3] >> 6 | dbus_buf[4] << 2 | dbus_buf[5] << 10) & 0x07FF) - Rocker_Mid); // 左侧摇杆上下
-		rc_ctrl->rc.ch[3] = (((dbus_buf[5] >> 1 | dbus_buf[6] << 7) & 0x07FF) - Rocker_Mid); // 左侧摇杆左右
-		rc_ctrl->rc.ch[4] = (((dbus_buf[6] >> 4 | dbus_buf[7] << 4) & 0x07FF) - Rocker_Mid); // 左侧旋钮
-		rc_ctrl->rc.ch[5] = (((dbus_buf[7] >> 7 | dbus_buf[8] << 1 | dbus_buf[9] << 9) & 0x07FF) - Rocker_Mid); // 右侧旋钮
-		rc_ctrl->rc.ch[6] = (((dbus_buf[9] >> 2 | dbus_buf[10] << 6) & 0x07FF) - Rocker_Mid) / Rocker_Delt_Range; // 一拨杆
-		rc_ctrl->rc.ch[7] = (((dbus_buf[10] >> 5 | dbus_buf[11] << 3) & 0x07FF) - Rocker_Mid) / Rocker_Delt_Range; // 二拨杆
-		rc_ctrl->rc.ch[8] = (((dbus_buf[12] | dbus_buf[13] << 8) & 0x07FF) - Rocker_Mid) / Rocker_Delt_Range;  // 三拨杆
-		rc_ctrl->rc.ch[9] = (((dbus_buf[13] >> 3 | dbus_buf[14] << 5) & 0x07FF) - Rocker_Mid) / Rocker_Delt_Range; // 四拨杆
+    const int16_t threshold = 3 * Rocker_Delt_Range / 4;
+    const int16_t delta = (int16_t)raw - Rocker_Mid;
+    if (raw == 0u || raw == 0x7FFu) return 0;
+    return (delta > threshold) ? 1 : ((delta < -threshold) ? -1 : 0);
 }
 
- static void sbus_to_rc(volatile const uint8_t *sbus_buf, RC_ctrl_t *rc_ctrl)
+static void sbus_to_rc(volatile const uint8_t *sbus_buf, RC_ctrl_t *rc_ctrl)
 {
     if (sbus_buf == NULL || rc_ctrl == NULL)
     {
@@ -173,9 +160,34 @@ static void dbus_to_rc(volatile const uint8_t *dbus_buf, RC_ctrl_t *rc_ctrl)
 		rc_ctrl->rc.ch[4] = (((sbus_buf[6] >> 4 | sbus_buf[7] << 4) & 0x07FF) - Rocker_Mid); // 左侧旋钮
 		rc_ctrl->rc.ch[5] = (((sbus_buf[7] >> 7 | sbus_buf[8] << 1 | sbus_buf[9] << 9) & 0x07FF) - Rocker_Mid); // 右侧旋钮
 		rc_ctrl->rc.ch[6] = (((sbus_buf[9] >> 2 | sbus_buf[10] << 6) & 0x07FF) - Rocker_Mid) / Rocker_Delt_Range; // 一拨杆
-		rc_ctrl->rc.ch[7] = (((sbus_buf[10] >> 5 | sbus_buf[11] << 3) & 0x07FF) - Rocker_Mid) / Rocker_Delt_Range; // 二拨杆
-		rc_ctrl->rc.ch[8] = (((sbus_buf[12] | sbus_buf[13] << 8) & 0x07FF) - Rocker_Mid) / Rocker_Delt_Range;  // 三拨杆
+		rc_ctrl->rc.ch[7] = rc_switch_position((sbus_buf[10] >> 5 | sbus_buf[11] << 3) & 0x07FF); // 二拨杆
+		rc_ctrl->rc.ch[8] = rc_switch_position((sbus_buf[12] | sbus_buf[13] << 8) & 0x07FF);  // 三拨杆
 		rc_ctrl->rc.ch[9] = (((sbus_buf[13] >> 3 | sbus_buf[14] << 5) & 0x07FF) - Rocker_Mid) / Rocker_Delt_Range; // 四拨杆
+}
+
+static void rc_publish_frame(volatile const uint8_t *frame)
+{
+    sbus_to_rc(frame, &rc_ctrl);
+    key.ch0 = (uint16_t)(rc_ctrl.rc.ch[0] + Rocker_Mid);
+    key.ch1 = (uint16_t)(rc_ctrl.rc.ch[1] + Rocker_Mid);
+    key.ch2 = (uint16_t)(rc_ctrl.rc.ch[2] + Rocker_Mid);
+    key.ch3 = (uint16_t)(rc_ctrl.rc.ch[3] + Rocker_Mid);
+    key.sw = mode_sw_to_key_mode(get_mode_sw_channel_value(&rc_ctrl));
+    key.rc6 = rc_ctrl.rc.ch[6];
+    key.rc7 = rc_ctrl.rc.ch[7];
+    key.rc8 = rc_ctrl.rc.ch[8];
+    key.rc9 = rc_ctrl.rc.ch[9];
+    key.sw_patrol   = (key.rc6 > 0);  /* SwA unchanged */
+    key.sw_friction = (key.rc7 > 0);  /* SwB up: off, down: manual request */
+    key.sw_spin     = (key.rc8 > 0);  /* SwC up: follow, middle: free, down: spin */
+    key.sw_estop    = (key.rc9 > 0);  /* SwD unchanged */
+    key.sw_ch8 = key.sw_spin;
+    key.pause = key.sw_spin;
+    key.btn_l = key.sw_estop; /* Legacy mirror, never send as follow. */
+#if BOARD_ROLE == BOARD_UPPER
+    board_note_rc_switches(1u);
+    board_note_input();
+#endif
 }
 
 /* 遥控失联的安全态：摇杆归中 + 锁急停。
@@ -186,6 +198,12 @@ static void dbus_to_rc(volatile const uint8_t *dbus_buf, RC_ctrl_t *rc_ctrl)
  * 发射机重新开机后，下一帧正常数据会把 sw_estop 按 ch9 重新写回。 */
 static void rc_apply_failsafe(void)
 {
+#if BOARD_ROLE == BOARD_UPPER
+    board_note_rc_switches(0u);
+#endif
+    /* Even in autonomous mode a lost receiver cannot hold a manual request. */
+    key.pause = key.sw_spin = key.sw_friction = key.sw_ch8 = 0u;
+    key.rc7 = key.rc8 = 0;
     /* 自主模式（CMD09）下遥控失联不算故障：不归中、不锁急停，
      * 否则「不开遥控器 = 车完全不动」的老坑会原样复现。
      * PC 速度链路仍有 200ms 指令超时 + CMD04 急停兜底。
@@ -216,15 +234,9 @@ static void rc_apply_failsafe(void)
     key.ch2 = (uint16_t)RC_CH_VALUE_OFFSET;
     key.ch3 = (uint16_t)RC_CH_VALUE_OFFSET;
     key.sw = 0u;
-    key.pause = 0u;
     key.sw_patrol = 0u;
-    key.sw_spin = 0u;
-    key.sw_friction = 0u;
     key.sw_estop = 1u;
-    key.sw_ch8 = 0u;
     key.rc6 = 0;
-    key.rc7 = 0;
-    key.rc8 = 0;
     key.rc9 = 0;
     key.btn_l = 0u;
 }
@@ -260,84 +272,13 @@ void RC_USART3_IRQHandler(void)
             }
             rc_failsafe_active = 0u;
             rc_sbus_ok_count++;
-            sbus_to_rc(sbus_rx_buf[current_buf_index], &rc_ctrl);
-            /* 同步遥控器数据到全局key结构体 */
-            key.ch0 = (uint16_t)(rc_ctrl.rc.ch[0] + 1024);
-            key.ch1 = (uint16_t)(rc_ctrl.rc.ch[1] + 1024);
-            key.ch2 = (uint16_t)(rc_ctrl.rc.ch[2] + 1024);
-            key.ch3 = (uint16_t)(rc_ctrl.rc.ch[3] + 1024);
-            /* 模式切换通道可配置，默认使用 ch6 */
-            key.sw = mode_sw_to_key_mode(get_mode_sw_channel_value(&rc_ctrl));
-            /* 用ch7拨杆映射到pause */
-            key.pause = (rc_ctrl.rc.ch[7] > 0) ? 1u : 0u;
-            /* 实测通道（2026-11-21 逐位扫描确认）：
-             *   SwA -> ch[6]   巡逻
-             *   SwB -> ch[7]   小陀螺
-             *   SwC -> ch[8]   摩擦轮
-             *   SwD -> ch[9]   急停
-             */
-            /* 原始值实测为 -1/0/+1（通道已归一化）：
-             *   ch6 两档 ±1  -> SwA 巡逻
-             *   ch7 三档 -1/0/+1 -> SwB 小陀螺
-             *   ch8 三档 -1/0/+1 -> SwC 摩擦轮
-             *   ch9 正负两态 -> SwD 急停（**正 = 急停**；旧注释写成"负=急停"是反的）
-             */
-            /* 四个开关统一：通道 > 0（拨到「上」）触发对应功能；SwD 上拨 = 急停 */
-            key.sw_patrol   = (rc_ctrl.rc.ch[6] > 0) ? 1u : 0u;    /* SwA 上=巡逻 */
-            key.sw_spin     = (rc_ctrl.rc.ch[7] > 0) ? 1u : 0u;    /* SwB 上=小陀螺 */
-            key.sw_friction = (rc_ctrl.rc.ch[8] > 0) ? 1u : 0u;    /* SwC 上=发射机构（摩擦轮+拨弹） */
-            key.sw_estop    = (rc_ctrl.rc.ch[9] > 0) ? 1u : 0u;    /* SwD 上=急停 */
-            key.sw_ch8      = (rc_ctrl.rc.ch[8] > 0) ? 1u : 0u;
-            key.rc6 = rc_ctrl.rc.ch[6];
-            key.rc7 = rc_ctrl.rc.ch[7];
-            key.rc8 = rc_ctrl.rc.ch[8];
-            key.rc9 = rc_ctrl.rc.ch[9];
-            /* ch9（四拨杆）：上拨<0=关，下拨>0=开，映射到btn_l供底盘跟随使用 */
-            key.btn_l = (rc_ctrl.rc.ch[9] > 0) ? 1u : 0u;
-#if BOARD_ROLE == BOARD_UPPER
-            board_note_input();
-#endif
+            rc_publish_frame(sbus_rx_buf[current_buf_index]);
         }
         else if(this_time_rx_len == RC_FRAME_LENGTH_DBUS)
         {
             rc_dbus_ok_count++;
-            dbus_to_rc(sbus_rx_buf[current_buf_index], &rc_ctrl);
-            /* 同步遥控器数据到全局key结构体 */
-            key.ch0 = (uint16_t)(rc_ctrl.rc.ch[0] + 1024);
-            key.ch1 = (uint16_t)(rc_ctrl.rc.ch[1] + 1024);
-            key.ch2 = (uint16_t)(rc_ctrl.rc.ch[2] + 1024);
-            key.ch3 = (uint16_t)(rc_ctrl.rc.ch[3] + 1024);
-            /* 模式切换通道可配置，默认使用 ch6 */
-            key.sw = mode_sw_to_key_mode(get_mode_sw_channel_value(&rc_ctrl));
-            /* 用ch7拨杆映射到pause */
-            key.pause = (rc_ctrl.rc.ch[7] > 0) ? 1u : 0u;
-            /* 实测通道（2026-11-21 逐位扫描确认）：
-             *   SwA -> ch[6]   巡逻
-             *   SwB -> ch[7]   小陀螺
-             *   SwC -> ch[8]   摩擦轮
-             *   SwD -> ch[9]   急停
-             */
-            /* 原始值实测为 -1/0/+1（通道已归一化）：
-             *   ch6 两档 ±1  -> SwA 巡逻
-             *   ch7 三档 -1/0/+1 -> SwB 小陀螺
-             *   ch8 三档 -1/0/+1 -> SwC 摩擦轮
-             *   ch9 正负两态 -> SwD 急停（**正 = 急停**；旧注释写成"负=急停"是反的）
-             */
-            /* 四个开关统一：通道 > 0（拨到「上」）触发对应功能；SwD 上拨 = 急停 */
-            key.sw_patrol   = (rc_ctrl.rc.ch[6] > 0) ? 1u : 0u;    /* SwA 上=巡逻 */
-            key.sw_spin     = (rc_ctrl.rc.ch[7] > 0) ? 1u : 0u;    /* SwB 上=小陀螺 */
-            key.sw_friction = (rc_ctrl.rc.ch[8] > 0) ? 1u : 0u;    /* SwC 上=发射机构（摩擦轮+拨弹） */
-            key.sw_estop    = (rc_ctrl.rc.ch[9] > 0) ? 1u : 0u;    /* SwD 上=急停 */
-            key.sw_ch8      = (rc_ctrl.rc.ch[8] > 0) ? 1u : 0u;
-            key.rc6 = rc_ctrl.rc.ch[6];
-            key.rc7 = rc_ctrl.rc.ch[7];
-            key.rc8 = rc_ctrl.rc.ch[8];
-            key.rc9 = rc_ctrl.rc.ch[9];
-            /* ch9（四拨杆）：上拨<0=关，下拨>0=开，映射到btn_l供底盘跟随使用 */
-            key.btn_l = (rc_ctrl.rc.ch[9] > 0) ? 1u : 0u;
-#if BOARD_ROLE == BOARD_UPPER
-            board_note_input();
-#endif
+            rc_failsafe_active = 0u;
+            rc_publish_frame(sbus_rx_buf[current_buf_index]);
         }
         else
         {

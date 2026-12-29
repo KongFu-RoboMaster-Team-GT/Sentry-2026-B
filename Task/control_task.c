@@ -54,7 +54,6 @@ static void VTM_UART_Init(void);
 void CONTROL_TASK(void const * argument)
 {
     uint8_t frame_buf[RX_BUF_SIZE];
-    VTM_Data_t parsed_key;
 
     VTM_UART_Init();
 
@@ -66,18 +65,14 @@ void CONTROL_TASK(void const * argument)
 
         taskENTER_CRITICAL();
         memcpy(frame_buf, VTM_Rx_Buf, RX_BUF_SIZE);
-        /* VTM 帧不携带 sw_patrol/sw_spin/sw_friction/sw_estop/rc6~9，
-         * 这些字段由另一路输入（DBUS）维护；先拷贝当前值再解析，
-         * 避免把未初始化的栈内容写回全局 key。 */
-        parsed_key = key;
         taskEXIT_CRITICAL();
 
         if (frame_buf[0] == 0xA9 && frame_buf[1] == 0x53 && verify_crc16_check_sum(frame_buf, VTM_FRAME_SIZE))
         {
-            VTM_Data_Parsing(frame_buf, &parsed_key);
-
+            /* Update only fields carried by VTM. A whole-struct copy here
+             * could restore old switches after an intervening RC interrupt. */
             taskENTER_CRITICAL();
-            key = parsed_key;
+            VTM_Data_Parsing(frame_buf, &key);
 #if BOARD_ROLE == BOARD_UPPER
             board_note_input();
 #endif
@@ -107,10 +102,7 @@ static void VTM_Data_Parsing(uint8_t *p_frame, VTM_Data_t *out_data)
         return;
     }
 
-    // 1. 基础校验：帧头校验与CRC校验
-    if (p_frame[0] != 0xA9 || p_frame[1] != 0x53) return;
-    if (!verify_crc16_check_sum(p_frame, VTM_FRAME_SIZE)) return;
-
+    /* Header and CRC were checked on the local copy before locking. */
     // 2. 摇杆与通道解析 (非字节对齐位移)
     out_data->ch0 = ((p_frame[2] >> 0) | (p_frame[3] << 8)) & 0x07FF;
     out_data->ch1 = ((p_frame[3] >> 3) | (p_frame[4] << 5)) & 0x07FF;

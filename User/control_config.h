@@ -49,7 +49,7 @@
 /* LOWER: per-axis slew on manual stick release, before wheel mixing. */
 #define CHASSIS_RC_STOP_DECEL_MPS2 3.0f
 #define CHASSIS_ANGULAR_ACCEL_RPS2 8.0f
-/* SwB 顺时针自转一圈/秒。俯视逆时针为正，全向轮各自转项为 -wz*D。 */
+/* SwC 下档顺时针自转一圈/秒。俯视逆时针为正，全向轮各自转项为 -wz*D。 */
 #define CHASSIS_SPIN_OMEGA_RPS (-6.28318530718f)
 
 /* Synchronous observer reported OPPOSITE with -1: restore angle/rate agreement.

@@ -88,6 +88,7 @@ void pc_clear_stop(void)
 {
     uint32_t mask = pc_lock();
     stop_latched = 0;
+    board_cancel_pc_velocity();
     clear_command_locked();
     ++pc_diag.stop_clears;
     pc_unlock(mask);
@@ -218,33 +219,36 @@ static uint8_t dispatch(void)
         case 4:
             if (frame[4] > 1) return 0;
             mask = pc_lock(); stop_latched = frame[4]; clear_command_locked();
+            board_cancel_pc_velocity();
             effective_fire = 0; pc_unlock(mask); ++pc_diag.stop_commands; break;
         case 5: {
-            /* 底盘速度：vx/vy 转成摇杆通道注入 0x320；wz 经独立的 0x322
+            /* 底盘速度：vx/vy 按 PC 专用量程注入 0x320；wz 经独立的 0x322
              * 角速度帧下发给下板（2026-11-28 新增，替代原来的"丢弃"）。
-             * 返回值：0=已接受，1=超范围，3=急停锁存；
+             * 返回值：0=已接受，1=超范围，3=急停或急停前排队的旧帧；
              * 0x02 = 本平台不支持 PC 速度（SINGLE / LOWER，见下方 BOARD_ROLE 分支）。 */
             float vx = get_float(frame + 4);
             float vy = get_float(frame + 8);
             float wz = get_float(frame + 12);
             if (!finite_float(vx) || !finite_float(vy) || !finite_float(wz)) return 0;
-            if (vx < -PC_VEL_LIMIT_MPS || vx > PC_VEL_LIMIT_MPS ||
-                vy < -PC_VEL_LIMIT_MPS || vy > PC_VEL_LIMIT_MPS ||
+            if (!pc_velocity_in_range(vx, vy) ||
                 wz < -PC_OMEGA_LIMIT_RPS || wz > PC_OMEGA_LIMIT_RPS)
             {
                 data[0] = 0x01; reply(5, data, 1); break;   /* 超范围 */
             }
-            mask = pc_lock();
-            if (stop_latched) { pc_unlock(mask); data[0] = 0x03; reply(5, data, 1); break; }
-            pc_unlock(mask);
+            /* dispatch() already holds pc_lock. */
+            if (stop_latched) { data[0] = 0x03; reply(5, data, 1); break; }
 #if BOARD_ROLE != BOARD_UPPER
             /* 单板 / 下板没有 PC 速度通道：明确回"平台不支持"，
              * 不要回 0x00 让上位机以为指令生效了。 */
-            data[0] = 0x02; reply(5, data, 1); break;
+            data[0] = 0x02;
+#else
+            if (board_set_pc_velocity(vx, vy, wz, parser_tick))
+            {
+                ++pc_diag.velocity_commands;
+                data[0] = 0x00;
+            }
+            else data[0] = 0x03;
 #endif
-            board_set_pc_velocity(vx, vy, wz);
-            ++pc_diag.velocity_commands;
-            data[0] = 0x00;                                 /* wz 经 0x322 下发，已支持 */
             reply(5, data, 1); break;
         }
         case 7:
@@ -259,6 +263,8 @@ static uint8_t dispatch(void)
              * 返回 0=已生效，1=模式号非法。掉电复位回 0。 */
             if (frame[4] > PC_VEL_FRAME_MAX) { data[0] = 0x01; reply(8, data, 1); break; }
             mask = pc_lock();
+            /* A previously accepted velocity belongs to its original frame. */
+            if (usb_vel_frame != frame[4]) board_cancel_pc_velocity();
             usb_vel_frame = frame[4];
             pc_unlock(mask);
             data[0] = 0x00; reply(8, data, 1); break;
@@ -290,7 +296,7 @@ static uint8_t dispatch(void)
         }
         case 6:
             /* 底盘反馈帧，布局按协议 v2。偏移 0/4/8（actual_vx/vy/wz）恒 0
-             * 占位：板间链路 v3 不携带轮速，固件没有实测底盘速度；旧版塞的
+             * 占位：板间链路 v4 不携带轮速，固件没有实测底盘速度；旧版塞的
              * ch6/7/8 开关原始值会被上位机当假速度，已删除。
              * fault_flags（DATA[13..14]，uint16 小端）只含故障位：
              * bit6 = 速度反馈无效（线上 40 00 = 0x0040）；ch9 调试已删除，
@@ -395,7 +401,7 @@ uint8_t usbreceive(const uint8_t *data, uint16_t len)
 void pc_link_reset_isr(void)
 {
     uint32_t mask = pc_lock(); reset_pending = 1; rx_tail = rx_head;
-    clear_command_locked(); effective_fire = 0; pc_unlock(mask);
+    clear_command_locked(); board_cancel_pc_velocity(); effective_fire = 0; pc_unlock(mask);
 }
 void pc_receive_isr(const uint8_t *data, uint16_t len)
 {
@@ -405,7 +411,7 @@ void pc_receive_isr(const uint8_t *data, uint16_t len)
     free_bytes = (rx_tail + PC_RX_CAPACITY - rx_head - 1u) % PC_RX_CAPACITY;
     if (len > free_bytes) {
         ++pc_diag.rx_overflows; reset_pending = 1; rx_tail = rx_head;
-        clear_command_locked(); effective_fire = 0; pc_unlock(mask); return;
+        clear_command_locked(); board_cancel_pc_velocity(); effective_fire = 0; pc_unlock(mask); return;
     }
     for (i = 0; i < len; ++i) {
         rx_ring[rx_head] = data[i]; rx_time[rx_head] = HAL_GetTick();

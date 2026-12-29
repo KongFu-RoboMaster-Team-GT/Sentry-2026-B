@@ -1,13 +1,14 @@
 #ifndef __PROTOCOL_H
 #define __PROTOCOL_H
 #include "main.h"
+#include "pc_velocity.h"
 #include <stdbool.h>
 
 /* ---------------- USB CDC 上位机协议参数 ----------------
  * 帧格式固定为 [0xAA][0x55][CMD][LEN][DATA...][SUM]，
  * SUM = CMD+LEN+DATA 按 8 位回绕累加。CMD/LEN/DATA 布局一律不得改动，
  * 上位机已按此实现。 */
-#define PC_COMMAND_TIMEOUT_MS 200u     /* CMD01 角度/开火指令有效期，超时自动失效 */
+#define PC_COMMAND_TIMEOUT_MS 200u     /* CMD01 与 CMD05 各自按收到完整帧的时间计时 */
 /* CMD 0x0B RC 避障守护标志的有效期：上位机 20Hz 发，连续 5 帧没到就当守护不在，
  * 自动退回纯遥控（上位机/守护节点挂掉不能把车永久锁死）。 */
 #define PC_RC_GUARD_TIMEOUT_MS 250u
@@ -33,8 +34,8 @@
 
 /* 数值合法性边界：拒绝 NaN/Inf 与离谱值，避免异常指令直接驱动执行器。 */
 #define PC_AIM_LIMIT_DEG 180.0f        /* CMD01 yaw/pitch 绝对值上限 */
-#define PC_VEL_LIMIT_MPS 2.0f          /* CMD05 vx/vy 绝对值上限 */
-#define PC_OMEGA_LIMIT_RPS 10.0f       /* CMD05 wz 绝对值上限（当前仅校验、被忽略） */
+/* PC_VEL_LIMIT_MPS and its v4 channel codec are shared with LOWER. */
+#define PC_OMEGA_LIMIT_RPS 10.0f       /* CMD05 wz absolute limit, sent on 0x322 */
 #define PC_ATTITUDE_LIMIT_DEG 10000.0f /* 姿态可信范围，粗筛 IMU 异常 */
 #define PC_HALF_TURN_DEG 180.0f
 #define PC_FULL_TURN_DEG 360.0f

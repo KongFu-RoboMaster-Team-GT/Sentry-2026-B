@@ -23,8 +23,9 @@ const float chassis_wheel_sign[4] = {1.0f, 1.0f, 1.0f, 1.0f};
  * 反馈、离线保护和电流发送共用这张表，表内为从 0 开始的硬件索引。 */
 static const uint8_t chassis_wheel_map[4] = {3u, 2u, 0u, 1u};
 
-static uint8_t chassis_follow_enabled = 0;
 #if BOARD_ROLE == BOARD_LOWER
+static uint8_t chassis_follow_enabled;
+static uint8_t slew_in_body_frame;
 static float gimbal_vx_applied, gimbal_vy_applied, chassis_omega_applied;
 static uint8_t chassis_idle_latched = 1, chassis_brake_timing;
 static uint32_t chassis_brake_start;
@@ -139,11 +140,11 @@ static void rc_control(void);
 #define CHASSIS_ZERO_EPS_V  0.02f
 #define CHASSIS_ZERO_EPS_W  0.05f
 
-/* 底盘跟随 PID 参数（theta 单位：度，输出单位：rad/s）
- * 如果跟随方向反了，将 FOLLOW_KP 改为负值 */
+/* theta = gimbal yaw relative to chassis, degrees CCW. Positive chassis
+ * omega (rad/s CCW) closes a positive offset. */
 #define FOLLOW_KP        0.05f
 #define FOLLOW_KI        0.002f
-#define FOLLOW_OUT_MAX   6.0f
+#define FOLLOW_OUT_MAX   3.0f  /* rad/s, PID_t.Out_Max stores whole units */
 #define FOLLOW_DEAD_ZONE 2.0f
 
 #if BOARD_ROLE == BOARD_LOWER
@@ -177,8 +178,8 @@ static uint8_t chassis_can_release(uint8_t stop_requested)
 }
 #endif
 
-/* SwB 小陀螺开关：上板/单板由遥控器直接给 sw_spin；
- * 下板经板间链路只拿到 pause 位（board_link 用 ch7 映射，见 control_config.h）。 */
+/* SwC 下档小陀螺：上板/单板由遥控器直接给 sw_spin；
+ * 下板经板间链路只拿到 pause 位（board_link 用 ch8 映射，见 control_config.h）。 */
 static uint8_t chassis_spin_requested(void)
 {
 #if BOARD_ROLE == BOARD_LOWER
@@ -188,19 +189,28 @@ static uint8_t chassis_spin_requested(void)
 #endif
 }
 
-/* 小陀螺优先于跟随/停车：拨上即按固定角速度自转；
- * 未开小陀螺且未开跟随时才把 omega 归零。
- * 跟随模式下的 omega 由主循环中的 follow_pid 写入，此处不赋值。 */
-static void chassis_set_spin_omega(uint8_t spin)
+/* Select a new rotation request every period, before the stop decision.
+ * Never retain a previous command after PC takeover or loss of yaw data. */
+static void chassis_select_rotation(void)
 {
-	if (spin)
-	{
-		chassis_motion.chassis_target_omega = CHASSIS_SPIN_OMEGA_RPS;
-	}
-	else if (!chassis_follow_enabled)
-	{
-		chassis_motion.chassis_target_omega = 0.0f;
-	}
+    const uint8_t spin = chassis_spin_requested();
+    chassis_motion.chassis_target_omega = spin ? CHASSIS_SPIN_OMEGA_RPS : 0.0f;
+#if BOARD_ROLE == BOARD_LOWER
+    {
+        float pc_wz;
+        const uint8_t requested = key.btn_l && !spin && !key.pc_vel;
+        const uint8_t yaw_ok = lower_diag.feedback_age_ms[4] <= BOARD_MOTOR_TIMEOUT_MS &&
+                               chassis_motion.now_ecd < 8192.0f && board_yaw_enabled();
+        const float follow = chassis_follow_control(&follow_pid, chassis_motion.theta, requested && yaw_ok);
+        chassis_follow_enabled = requested && yaw_ok;
+        if (chassis_follow_enabled)
+            chassis_motion.chassis_target_omega = follow;
+        else if (requested)
+            chassis_omega_applied = 0.0f; /* No run-on on invalid yaw. */
+        else if (!spin && key.pc_vel && board_pc_omega_fresh(&pc_wz))
+            chassis_motion.chassis_target_omega = pc_wz;
+    }
+#endif
 }
 
 /* 急停/停车/输入失效共用：清四路速度环与跟随环、清斜坡状态、下发零电流。 */
@@ -214,6 +224,7 @@ static void chassis_stop(void)
 	PID_Clear_Error(&follow_pid);
 #if BOARD_ROLE == BOARD_LOWER
 	gimbal_vx_applied = gimbal_vy_applied = chassis_omega_applied = 0.0f;
+    slew_in_body_frame = 0;
 	for (i = 0; i < 4; ++i)
 	{
 		chassis_motion.wheel_target_omega[i] = 0;
@@ -274,6 +285,7 @@ void CHASSIS_TASK(void const * argument)
              * still executes every 1ms using LOWER's local CAN2 feedback. */
             if (!board_prepare_chassis_input())
             {
+                chassis_follow_enabled = 0;
                 chassis_stop();
                 chassis_idle_latched = lower_diag.idle_latched = 1;
                 chassis_brake_timing = 0;
@@ -298,35 +310,9 @@ void CHASSIS_TASK(void const * argument)
 				 * 始终走遥控路径。PC 速度由 board_link 在 0x320 帧层注入。 */
 					rc_control();
 
-					/* 底盘跟随：当跟随使能且未处于小陀螺模式时，用 theta PID 控制底盘旋转 */
-					uint8_t spinning = chassis_spin_requested();   /* SwB 小陀螺 */
-#if BOARD_ROLE == BOARD_LOWER
-                    {
-                        float follow_omega = chassis_follow_control(&follow_pid, chassis_motion.theta,
-                                                                    chassis_follow_enabled && !spinning);
-                        if (chassis_follow_enabled && !spinning)
-                            chassis_motion.chassis_target_omega = follow_omega;
-                    }
-#else
-					if (chassis_follow_enabled && !spinning)
-					{
-						float follow_omega;
-						PID_Set_Values(&follow_pid, chassis_motion.theta, 0.0f);
-						PID_Calculate(&follow_pid, &follow_omega);
-						chassis_motion.chassis_target_omega = follow_omega;
-					}
-#endif
+                    chassis_select_rotation();
 
 #if BOARD_ROLE == BOARD_LOWER
-                    /* PC 角速度：门控在 board_pc_omega_fresh() 里，这里只管用。
-                     * 必须放在"是否停车"判定之前，否则纯转向（vx=vy=0）会先被判停车。 */
-                    {
-                        float pc_wz;
-                        if (key.pc_vel != 0u && !spinning && board_pc_omega_fresh(&pc_wz) != 0u)
-                            /* spinning（SwB 小陀螺）时 PC 的 0x322 角速度不得覆盖，否则接上位机后
-                             * 小陀螺会被瞬间清零，表现为"按 SwB 底盘不转"（2026-12-03）。 */
-                            chassis_motion.chassis_target_omega = pc_wz;
-                    }
                     /* 输入失效必须等同于停车：板间 CAN 一旦 bus-off / 断线，
                      * 下板既收不到新指令也收不到急停，key 里的通道值是最后一次
                      * 的注入值，只按"目标是否为零"判断会让底盘按旧指令一直跑
@@ -425,13 +411,21 @@ static void gimbal_coordinate_resolution(float theta, chassis_motion_value_t *ch
     float vy = chassis_motion->gimbal_target_vy;
     arm_sin_cos_f32(theta, &sin_theta, &cos_theta); 
 #if BOARD_ROLE == BOARD_LOWER
-    /* Limit operator translation in the gun frame, BEFORE rotating the basis.
-     * Body-frame components must follow theta during spin; their changing
-     * coordinates are not a fresh acceleration request from the operator. */
-    /* Only a centered manual stop gets the faster ramp. Preserve the PC
-     * and spin paths, including their normal translation slew. */
+    const uint8_t body = key.pc_vel && !key.pc_vel_gimbal;
+    /* Preserve the physical velocity at a frame change (CMD08, timeout,
+     * RC takeover). Only the basis changes. The normal slew is unchanged. */
+    if (body != slew_in_body_frame)
+    {
+        float old_x = gimbal_vx_applied, old_y = gimbal_vy_applied;
+        float s = body ? sin_theta : -sin_theta;
+        gimbal_vx_applied = cos_theta * old_x - s * old_y;
+        gimbal_vy_applied = s * old_x + cos_theta * old_y;
+        slew_in_body_frame = body;
+    }
+    /* Releasing the translation stick should brake just as fast while
+     * turning to follow. Keep the existing PC and spin translation ramps. */
     const float slew_mps2 = (key.pc_vel == 0u && vx == 0.0f && vy == 0.0f &&
-                             chassis_motion->chassis_target_omega == 0.0f)
+                             (chassis_follow_enabled || chassis_motion->chassis_target_omega == 0.0f))
                           ? CHASSIS_RC_STOP_DECEL_MPS2 : CHASSIS_LINEAR_ACCEL_MPS2;
     control_slew_vector(vx, vy, &gimbal_vx_applied, &gimbal_vy_applied, slew_mps2 * 0.001f);
     vx = gimbal_vx_applied;
@@ -445,7 +439,7 @@ static void gimbal_coordinate_resolution(float theta, chassis_motion_value_t *ch
      *   bit4=1, bit5=1 → 云台系，走下面的 R(theta)，即原厂行为。
      * 遥控摇杆（bit4=0）始终走云台系（小陀螺下车体在自转，只有云台系方向稳定）。 */
 #if BOARD_ROLE == BOARD_LOWER
-    if (key.pc_vel != 0u && key.pc_vel_gimbal == 0u)
+    if (body)
     {
         chassis_motion->chassis_target_vx = vx;
         chassis_motion->chassis_target_vy = vy;
@@ -496,6 +490,12 @@ static void rc_control(void)
 {
 #if BOARD_ROLE == BOARD_LOWER
     uint16_t channels[2] = {key.ch0, key.ch1};
+    if (key.pc_vel)
+    {
+        pc_velocity_decode(key.ch0, key.ch1, &chassis_motion.gimbal_target_vx,
+                           &chassis_motion.gimbal_target_vy);
+        return;
+    }
     chassis_motion.gimbal_target_vx = CHASSIS_RC_FORWARD_SIGN * chassis_rc_axis(channels[CHASSIS_RC_FORWARD_CHANNEL]);
     chassis_motion.gimbal_target_vy = CHASSIS_RC_LEFT_SIGN * chassis_rc_axis(channels[CHASSIS_RC_LEFT_CHANNEL]);
 #else
@@ -504,14 +504,4 @@ static void rc_control(void)
 	chassis_motion.gimbal_target_vy =
 		-control_rc_delta(key.ch1, RC_CH_CENTER_CNT, RC_CH_DEADBAND) / RC_CH_RANGE;
 #endif
-
-	/* 底盘跟随已停用（2026-12-01）：key.btn_l 与 key.sw_estop 都来自 ch9，
-	 * 开跟随就等于按急停，整车立刻禁能；而 0x320 的 bit3 恒为 0，
-	 * 下板永远收不到跟随请求。这个功能在生产路径上不可达，与其留着误导，
-	 * 不如显式关掉：chassis_follow_enabled 恒 0，follow_pid 保留给主机测试。
-	 * 需要跟随时应改用独立通道，并同时给 0x320 分配一个 flag 位。 */
-	chassis_follow_enabled = 0;
-
-	/* 小陀螺优先于跟随/停车：拨上即按固定角速度自转。 */
-	chassis_set_spin_omega(chassis_spin_requested());
 }
