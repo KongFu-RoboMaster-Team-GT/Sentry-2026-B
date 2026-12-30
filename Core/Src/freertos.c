@@ -34,6 +34,10 @@
 #include "referee_task.h"
 #include "calibrate_task.h"
 #include "board_config.h"
+#include "control_config.h"
+#if BOARD_ROLE == BOARD_LOWER && (NAV_BENCH_3MPS || NAV_BRIDGE_VERIFIED)
+#include "nav_body_gyro.h"
+#endif
 #if BOARD_ROLE != BOARD_SINGLE
 #include "board_link.h"
 #endif
@@ -157,6 +161,10 @@ void MX_FREERTOS_Init(void) {
 #if BOARD_ROLE != BOARD_UPPER
   osThreadDef(chassis_task, CHASSIS_TASK, osPriorityHigh, 0, 512);
   chassis_taskHandle = osThreadCreate(osThread(chassis_task), NULL);
+#if BOARD_ROLE == BOARD_LOWER && (NAV_BENCH_3MPS || NAV_BRIDGE_VERIFIED)
+  osThreadDef(nav_gyro, nav_body_gyro_task, osPriorityNormal, 0, 256);
+  osThreadCreate(osThread(nav_gyro), NULL);
+#endif
 #endif
 #if BOARD_ROLE != BOARD_LOWER
 

@@ -1,1 +1,2 @@
 firmware/*.hex -text
+firmware/bench/*.hex -text

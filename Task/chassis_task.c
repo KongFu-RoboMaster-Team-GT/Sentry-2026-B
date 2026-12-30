@@ -3,6 +3,7 @@
 #include "control_geometry.h"
 #if BOARD_ROLE == BOARD_LOWER
 #include "board_link.h"
+#include "nav_sample.h"
 #include "chassis_control.h"
 #include "dvc_referee.h"
 #endif
@@ -239,6 +240,7 @@ static void chassis_stop(void)
     lower_diag.omega_applied = 0.0f;
 	gimbal_vx_applied = gimbal_vy_applied = chassis_omega_applied = 0.0f;
     slew_in_body_frame = 0;
+    nav_lower_output(0.0f, 0.0f, 0);
 	for (i = 0; i < 4; ++i)
 	{
 		chassis_motion.wheel_target_omega[i] = 0;
@@ -290,7 +292,7 @@ void CHASSIS_TASK(void const * argument)
             }
 #endif
 #if BOARD_ROLE == BOARD_LOWER
-            uint8_t motor_index;
+            uint8_t motor_index, saturated = 0;
             uint8_t previous_stale = lower_diag.stale_wheel_mask;
             uint32_t loop_tick = HAL_GetTick();
             uint32_t loop_gap = (uint32_t)(loop_tick - previous_loop_tick);
@@ -389,7 +391,10 @@ void CHASSIS_TASK(void const * argument)
                         }
                         chassis_speed_pid(&chassis[i], &chassis_motion.motor_output_value[i]);
                         if (fabsf(chassis_motion.motor_output_value[i]) >= chassis[i].Out_Max)
+                        {
                             ++lower_diag.wheel_saturation_count[i];
+                            saturated |= 1u << chassis_wheel_map[i];
+                        }
                     }
                 }
 #else
@@ -404,6 +409,8 @@ void CHASSIS_TASK(void const * argument)
 			}
 #if BOARD_ROLE == BOARD_LOWER
 			chassis_power_limit();
+            nav_lower_output(chassis_motion.chassis_target_vx, chassis_motion.chassis_target_vy,
+                             saturated | (lower_diag.power_limit_scale < 1.0f ? 0x10u : 0u));
 #endif
 #if BOARD_ROLE == BOARD_LOWER
                 {
@@ -434,9 +441,21 @@ static void gimbal_coordinate_resolution(float theta, chassis_motion_value_t *ch
     float32_t sin_theta, cos_theta;
     float vx = chassis_motion->gimbal_target_vx;
     float vy = chassis_motion->gimbal_target_vy;
-    arm_sin_cos_f32(theta, &sin_theta, &cos_theta); 
 #if BOARD_ROLE == BOARD_LOWER
-    const uint8_t body = key.pc_vel && !key.pc_vel_gimbal;
+    const uint8_t body = nav_cycle.selected || (key.pc_vel && !key.pc_vel_gimbal);
+    /* The sampled target is already in body axes, including while braking.
+     * R(theta) is needed only for manual motion or a nonzero basis change. */
+    sin_theta = 0.0f; cos_theta = 1.0f;
+    if (!nav_cycle.selected)
+        arm_sin_cos_f32(theta, &sin_theta, &cos_theta);
+    else if (!slew_in_body_frame)
+    {
+        /* On manual handback the previous physical reference is already
+         * available. Re-rotating it by today's yaw would add a lateral step. */
+        gimbal_vx_applied = chassis_motion->chassis_target_vx;
+        gimbal_vy_applied = chassis_motion->chassis_target_vy;
+        slew_in_body_frame = 1;
+    }
     /* Preserve the physical velocity at a frame change (CMD08, timeout,
      * RC takeover). Only the basis changes. The normal slew is unchanged. */
     if (body != slew_in_body_frame)
@@ -452,18 +471,20 @@ static void gimbal_coordinate_resolution(float theta, chassis_motion_value_t *ch
     const float slew_mps2 = (key.pc_vel == 0u && vx == 0.0f && vy == 0.0f &&
                              (chassis_follow_enabled || chassis_motion->chassis_target_omega == 0.0f))
                           ? CHASSIS_RC_STOP_DECEL_MPS2 : CHASSIS_LINEAR_ACCEL_MPS2;
-    control_slew_vector(vx, vy, &gimbal_vx_applied, &gimbal_vy_applied, slew_mps2 * 0.001f);
+    if (nav_cycle.selected)
+        nav_slew(vx, vy, &gimbal_vx_applied, &gimbal_vy_applied, HAL_GetTick());
+    else
+        control_slew_vector(vx, vy, &gimbal_vx_applied, &gimbal_vy_applied, slew_mps2 * 0.001f);
     vx = gimbal_vx_applied;
     vy = gimbal_vy_applied;
     chassis_omega_applied = control_slew(chassis_motion->chassis_target_omega, chassis_omega_applied,
                                         CHASSIS_ANGULAR_ACCEL_RPS2 * 0.001f);
     /* Keep the unslewed request visible independently of deceleration. */
     lower_diag.omega_applied = chassis_omega_applied;
+#else
+    arm_sin_cos_f32(theta, &sin_theta, &cos_theta);
 #endif
-    /* PC 速度坐标系由 CMD08 运行时选择（0x320 bit5）：
-     *   bit4=1, bit5=0 → 车体系直通，云台怎么转都不带偏平移；
-     *   bit4=1, bit5=1 → 云台系，走下面的 R(theta)，即原厂行为。
-     * 遥控摇杆（bit4=0）始终走云台系（小陀螺下车体在自转，只有云台系方向稳定）。 */
+    /* 只有手动和非自主的旧云台系路径才每周期应用 R(theta)。 */
 #if BOARD_ROLE == BOARD_LOWER
     if (body)
     {
@@ -520,6 +541,12 @@ static void rc_control(void)
 {
 #if BOARD_ROLE == BOARD_LOWER
     uint16_t channels[2] = {key.ch0, key.ch1};
+    if (nav_cycle.selected)
+    {
+        chassis_motion.gimbal_target_vx = nav_cycle.x;
+        chassis_motion.gimbal_target_vy = nav_cycle.y;
+        return;
+    }
     if (key.pc_vel)
     {
         pc_velocity_decode(key.ch0, key.ch1, &chassis_motion.gimbal_target_vx,

@@ -21,7 +21,7 @@ static inline uint8_t pc_velocity_in_range(float x, float y)
            x*x + y*y <= PC_VEL_LIMIT_MPS * PC_VEL_LIMIT_MPS + PC_VEL_NORM_SQ_TOL;
 }
 
-/* Version 4, 0x320 bit4 only. Retain center, channel order and signs.
+/* Version 4/5, 0x320 bit4 only. Retain center, channel order and signs.
  * Round symmetrically, correcting the dominant component inward at the
  * edge of the disk. Both endpoints and whole m/s are exactly representable. */
 static inline uint8_t pc_velocity_encode(float vx, float vy, uint16_t *ch0, uint16_t *ch1)

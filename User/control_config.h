@@ -6,6 +6,24 @@
  * Positive relative angle is CCW viewed from above. */
 #define CHASSIS_YAW_ZERO_ECD 148u
 #define CHASSIS_YAW_ECD_SIGN 1.0f
+
+/* Release requires measured end-to-end timing. The separate bench pair
+ * instead tests received cadence + independent gyro. Never infer calibration
+ * from USB cadence. No runtime override or simulator inputs on hardware. */
+#ifndef NAV_BENCH_3MPS
+#define NAV_BENCH_3MPS 0
+#endif
+#define NAV_GYRO_AGE_MS 3u
+#define NAV_ACCEL_MPS2 0.8f
+#define NAV_ORDINARY_MPS 1.0f
+#define NAV_BRIDGE_VERIFIED 0u
+#define NAV_MAX_BODY_RATE 0.05f
+#define NAV_MAX_RATE_CHANGE 0.13f
+#define NAV_RATE_WINDOW_MS 75u
+#define NAV_ANGLE_MAX_GAP_MS 3u
+#define NAV_WHEEL_MAX_AGE_MS 5u
+#define NAV_SAMPLE_PERIOD_MS 50u
+#define NAV_PERIOD_ERROR_MS 3u
 /* 单板（BOARD_SINGLE）历史工程的云台编码器零点。双板下板使用上面的实测零点，
  * 单板沿用旧值以保证旧工程行为不变。 */
 #define CHASSIS_YAW_ZERO_ECD_SINGLE 6128u

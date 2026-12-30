@@ -148,7 +148,9 @@ def navigation(files):
                 assert p.x > .30, (t, p.x, p.y)
     print('PASS 2: CMD08=1, +/-2.5 rad/s, 8000 cycles, zero extra yaw')
     p = Pair(files)
-    p.run(100, GRANT + GIMBAL + vel(1))
+    # Exercise the original radio-authorized path here. The bidirectional
+    # v5 grant + negotiated path is covered by run_nav_sample.py.
+    p.run(100, GIMBAL + vel(1))
     for t in range(60000):
         p.ecd = (148 + 1000 + t*3) % 8192
         p.tick(vel(0) if t < 500 and t % 20 == 0 else b'')
@@ -197,6 +199,7 @@ def transitions(files):
     p.run(10, GRANT)
     p.select()
     assert p.mode == FOLLOW and not p.hold  # CMD09 grant alone
+    p.run(10, cmd(9, bytes([0])))  # retain legacy takeover/handback coverage
     p.run(10, vel(.5))
     p.forward = 1300
     p.swc = MID

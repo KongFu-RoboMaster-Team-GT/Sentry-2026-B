@@ -34,8 +34,8 @@
 
 /* 数值合法性边界：拒绝 NaN/Inf 与离谱值，避免异常指令直接驱动执行器。 */
 #define PC_AIM_LIMIT_DEG 180.0f        /* CMD01 yaw/pitch 绝对值上限 */
-/* PC_VEL_LIMIT_MPS and its v4 channel codec are shared with LOWER. */
-#define PC_OMEGA_LIMIT_RPS 10.0f       /* CMD05 wz absolute limit, sent on 0x322 */
+/* PC_VEL_LIMIT_MPS and its 340-count channel codec are shared with LOWER. */
+#define PC_OMEGA_LIMIT_RPS 10.0f       /* CMD05 wz absolute limit, 0x322 legacy or 0x323 paired */
 #define PC_ATTITUDE_LIMIT_DEG 10000.0f /* 姿态可信范围，粗筛 IMU 异常 */
 #define PC_HALF_TURN_DEG 180.0f
 #define PC_FULL_TURN_DEG 360.0f
@@ -88,7 +88,7 @@ uint8_t pc_get_mode(void);
 /* CMD08 速度坐标系。车体系=按车头方向执行，云台系=按云台朝向执行。 */
 enum {
     PC_VEL_FRAME_BODY = 0,     /* 默认；旧上板不带 CMD08 时也是这个 */
-    PC_VEL_FRAME_GIMBAL = 1,   /* 原厂行为，平移随云台角旋转 */
+    PC_VEL_FRAME_GIMBAL = 1,   /* 自主 v5 在接收时刻变换一次 */
     PC_VEL_FRAME_MAX = 1
 };
 uint8_t pc_get_velocity_frame(void);

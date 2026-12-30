@@ -222,9 +222,8 @@ static uint8_t dispatch(void)
             board_cancel_pc_velocity();
             effective_fire = 0; pc_unlock(mask); ++pc_diag.stop_commands; break;
         case 5: {
-            /* 底盘速度：vx/vy 按 PC 专用量程注入 0x320；wz 经独立的 0x322
-             * 角速度帧下发给下板（2026-11-28 新增，替代原来的"丢弃"）。
-             * 返回值：0=已接受，1=超范围，3=急停或急停前排队的旧帧；
+            /* 0x320 平移与 0x323 自主样本原子关联，旧遥控授权路径仍用 0x322。
+             * 返回值：0=已接受，1=超范围，3=保护拒绝或自主条件未满足；
              * 0x02 = 本平台不支持 PC 速度（SINGLE / LOWER，见下方 BOARD_ROLE 分支）。 */
             float vx = get_float(frame + 4);
             float vy = get_float(frame + 8);
@@ -296,7 +295,7 @@ static uint8_t dispatch(void)
         }
         case 6:
             /* 底盘反馈帧，布局按协议 v2。偏移 0/4/8（actual_vx/vy/wz）恒 0
-             * 占位：板间链路 v4 不携带轮速，固件没有实测底盘速度；旧版塞的
+             * 占位：板间链路 v5 不携带轮速，固件没有实测底盘速度；旧版塞的
              * ch6/7/8 开关原始值会被上位机当假速度，已删除。
              * fault_flags（DATA[13..14]，uint16 小端）只含故障位：
              * bit6 = 速度反馈无效（线上 40 00 = 0x0040）；ch9 调试已删除，
@@ -311,6 +310,10 @@ static uint8_t dispatch(void)
 #if BOARD_ROLE == BOARD_LOWER
             else data[12] = PC_CHASSIS_STATE_UNKNOWN;
 #else
+#if BOARD_ROLE == BOARD_UPPER
+            else if (board_autonomy_enabled() && !board_rc_input_valid())
+                data[12] = PC_CHASSIS_STATE_UNKNOWN;
+#endif
             else if (control_rc_delta(key.ch0, RC_CH_CENTER_CNT, RC_CH_DEADBAND) != 0 ||
                      control_rc_delta(key.ch1, RC_CH_CENTER_CNT, RC_CH_DEADBAND) != 0)
                 data[12] = PC_CHASSIS_STATE_RC_TAKEOVER;
@@ -319,13 +322,13 @@ static uint8_t dispatch(void)
             data[13] = PC_VELOCITY_FEEDBACK_INVALID;
             /* data[15] 原为保留 0，2026-11-28 起用来诊断"PC 速度为何没执行"：
              * bit0 运动使能、bit1 自主授权、bit2 PC 速度新鲜、bit3 注入中、bit4 急停、
-             * bit5 下板在线（0x32F 状态帧新鲜）。协议文档同步更新。 */
+             * bit5 下板在线，bit6 云台系单次变换已确认，bit7 高速就绪。 */
             data[15] = (uint8_t)((board_motion_enabled() ? 0x01u : 0u) |
                                  (board_autonomy_enabled() ? 0x02u : 0u) |
                                  (board_pc_vel_seen() ? 0x04u : 0u) |
                                  (board_pc_vel_active() ? 0x08u : 0u) |
                                  ((pc_stop_active() || board_rc_estop_active()) ? 0x10u : 0u) |
-                                 (board_chassis_link_ok() ? 0x20u : 0u));
+                                 (board_chassis_link_ok() ? 0x20u : 0u) | board_nav_bits());
             reply(6, data, sizeof(data)); break;
         case 11: {
             /* CMD 0x0B：RC 避障守护（上位机 rc_guard_node 20Hz 下发）。

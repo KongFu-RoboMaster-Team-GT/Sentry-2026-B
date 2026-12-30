@@ -7,6 +7,11 @@
 #define CALIBRATE_TASK_H
 #include "../User/Algorithm/alg_pid.c"
 #include "../Task/chassis_task.c"
+#define NAV_OFFLINE_FIXTURE 1
+uint32_t nav_fixture_seed;
+uint8_t nav_fixture_qualified;
+float nav_fixture_body_rate;
+#include "../User/nav_sample.c"
 #include "../User/Algorithm/SMC.c"
 #include "../User/Algorithm/ZeroCheck.c"
 /* Keep hardware/USB/INS outside this unit test, run the actual gimbal task. */
@@ -150,9 +155,14 @@ void arm_sin_cos_f32(float theta, float *s, float *c)
         float x2;
         if (rad > 3.14159265f) rad -= 6.28318531f;
         if (rad < -3.14159265f) rad += 6.28318531f;
+        float sign = 1.0f;
+        if (rad > PI/2) { rad = PI - rad; sign = -1.0f; }
+        if (rad < -PI/2) { rad = -PI - rad; sign = -1.0f; }
         x2 = rad * rad;
-        *s = rad * (1.0f - x2 / 6.0f * (1.0f - x2 / 20.0f * (1.0f - x2 / 42.0f)));
-        *c = 1.0f - x2 / 2.0f * (1.0f - x2 / 12.0f * (1.0f - x2 / 30.0f));
+        *s = rad * (1.0f - x2/6 * (1.0f - x2/20 * (1.0f - x2/42 * (1.0f - x2/72 *
+             (1.0f - x2/110 * (1.0f - x2/156))))));
+        *c = sign * (1.0f - x2/2 * (1.0f - x2/12 * (1.0f - x2/30 * (1.0f - x2/56 *
+             (1.0f - x2/90 * (1.0f - x2/132))))));
     }
 }
 uint32_t HAL_CAN_GetTxMailboxesFreeLevel(CAN_HandleTypeDef *can)
@@ -184,6 +194,9 @@ int HAL_CAN_AddTxMessage(CAN_HandleTypeDef *can, CAN_TxHeaderTypeDef *h, uint8_t
         if (slot == 3) return 1;
         can->Instance->TSR &= ~(CAN_TSR_TME0 << slot);
     }
+#ifdef CAPTURE_NAV_BUS
+    if (can == &hcan1) nav_fixture_tx(h->StdId, data);
+#endif
     ++tx_count; last_id = h->StdId; last_bus = can;
     memcpy(last_data, data, 8); *box = 1u << slot;
     if (can == &hcan1 && h->StdId == BOARD_CHASSIS_INPUT_ID)
@@ -1446,7 +1459,7 @@ void test_main(void)
     test_heat_ramp();
 #endif
     tick = 1000;
-    CHECK(board_diag.role == BOARD_ROLE && board_diag.protocol_version == 4);
+    CHECK(board_diag.role == BOARD_ROLE && board_diag.protocol_version == 5);
     /* CMD09 自主授权（无遥控也能执行 PC 速度）+ CMD10 板载 IMU 快照。 */
     {
         static const uint8_t autonomy_on[]  = {0xAA, 0x55, 9, 1, 1, 0x0B};
@@ -2125,17 +2138,17 @@ void test_main(void)
         CHECK(board_diag.chassis_frame_count == 3 && board_diag.chassis_rx_version == 2);
         CHECK(board_diag.chassis_reject_reason == BOARD_CHASSIS_BAD_VERSION && !board_motion_enabled());
     }
-    input_frame(1, 0x0FCD, 0); CHECK(board_motion_enabled() && !board_yaw_enabled());
-    CHECK(board_diag.chassis_reject_reason == BOARD_CHASSIS_ACCEPTED && board_diag.chassis_rx_version == 4);
+    input_frame(1, 0x0FCD, 0); /* v5: invalid sampled flags + reset. */
+    CHECK(!board_motion_enabled() && board_diag.chassis_reject_reason == BOARD_CHASSIS_BAD_CHANNEL);
+    input_frame(1, 0x0C0D, 0); CHECK(board_motion_enabled() && !board_yaw_enabled());
+    CHECK(board_diag.chassis_reject_reason == BOARD_CHASSIS_ACCEPTED && board_diag.chassis_rx_version == 5);
     CHECK(board_prepare_chassis_input());
     CHECK(lower_diag.input_reason == 0 && lower_diag.input_age_ms == 0);
     CHECK(lower_diag.ch0 == 1354 && lower_diag.ch1 == 1024 && lower_diag.mode == 1);
     CHECK(key.ch0 == 1354 && key.ch1 == 1024 && key.sw == 1);
     CHECK(chassis_input.pause && chassis_input.btn_l); /* Raw decode. */
     CHECK(!key.pause && !key.btn_l && lower_diag.rotation_reselect); /* Boot + calibration. */
-    /* bit6~9（原键鼠位）在输入帧里置 1（0x0FCD），但键鼠模式已删除：
-     * 保留位被忽略。bit4/5 已改作 PC 速度标记与坐标系，这里保持 0，
-     * 表示这批通道值来自真实遥控摇杆（云台系）。 */
+    /* Manual reset snapshot without the v5 sampled extension. */
     CHECK(key.pc_vel == 0);
     CHECK(key.pc_vel_gimbal == 0);
     CHECK(board_take_chassis_reset()); CHECK(!board_take_chassis_reset());

@@ -48,3 +48,5 @@ __pycache__/
 !firmware/
 !firmware/UPPER.hex
 !firmware/LOWER.hex
+!firmware/bench/UPPER.hex
+!firmware/bench/LOWER.hex

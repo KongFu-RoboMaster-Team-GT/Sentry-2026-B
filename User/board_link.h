@@ -65,9 +65,15 @@ typedef struct {
     uint32_t motor_can1_last_tick_ms[7];
     uint32_t motor_can1_age_ms[7];
     uint32_t shooter_tx_queued_count, shooter_tx_fail_count;
+    uint32_t can1_tx_expired_count, can1_tx_abort_fail_count;
+    uint32_t can1_tx_error, can1_tx_arbitration, can1_error_events;
+    uint32_t status_attempt, status_queued, status_busy, status_error, status_expired;
+    uint32_t status_tx_ok, status_tx_failure, status_tx_arbitration;
+    uint32_t status_bad_format, status_bad_checksum, status_old_seq, status_rx;
+    uint32_t status_timeouts, status_last_ms, status_max_gap_ms;
+    uint8_t status_seq;
 #if BOARD_ROLE == BOARD_UPPER
     uint32_t chassis_tx_fail_count, chassis_tx_last_tick_ms, chassis_tx_max_gap_ms;
-    uint32_t can1_tx_expired_count, can1_tx_abort_fail_count;
     uint32_t poll_max_gap_ms, can1_mcr, can1_tsr;
     uint8_t rotation_mode, follow_hold, follow_middle_ready;
 #endif
@@ -145,7 +151,7 @@ void board_note_input(void);
 void board_note_rc_switches(uint8_t valid, uint8_t swc_valid);
 uint8_t board_rc_switches_valid(void);
 #endif
-/* CMD05 / v4. Only a fresh, enabled input can be injected into 0x320. */
+/* CMD05 / v5. Only a fresh, enabled input can be injected into 0x320. */
 uint8_t board_set_pc_velocity(float vx, float vy, float wz, uint32_t received_tick);
 void board_cancel_pc_velocity(void);
 /* LOWER: PC yaw rate in the most recent board_prepare_chassis_input snapshot. */
@@ -168,6 +174,7 @@ uint8_t board_autonomy_enabled(void);
 uint8_t board_pc_vel_seen(void);
 uint8_t board_pc_vel_active(void);
 uint8_t board_chassis_link_ok(void);
+uint8_t board_nav_bits(void);
 uint8_t board_yaw_enabled(void);
 uint8_t board_lower_online(void);
 uint8_t board_prepare_chassis_input(void);

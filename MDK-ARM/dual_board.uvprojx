@@ -1587,6 +1587,11 @@
               <FileType>1</FileType>
               <FilePath>..\User\board_link.c</FilePath>
             </File>
+            <File>
+              <FileName>nav_sample.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\User\nav_sample.c</FilePath>
+            </File>
           </Files>
         </Group>
       </Groups>
@@ -3171,6 +3176,16 @@
               <FileName>board_link.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\User\board_link.c</FilePath>
+            </File>
+            <File>
+              <FileName>nav_body_gyro.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\User\nav_body_gyro.c</FilePath>
+            </File>
+            <File>
+              <FileName>nav_sample.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\User\nav_sample.c</FilePath>
             </File>
           </Files>
         </Group>

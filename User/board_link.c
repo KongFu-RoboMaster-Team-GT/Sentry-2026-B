@@ -1,4 +1,5 @@
 #include "board_link.h"
+#include "nav_sample.h"
 #include "control_config.h"
 #include "drv_CAN_receive.h"
 #include "cmsis_os.h"
@@ -23,7 +24,7 @@ static volatile uint8_t input_seen, chassis_seen, chassis_enable, yaw_seen, yaw_
 static int16_t yaw_command;
 static VTM_Data_t chassis_input;
 
-/* v4: a separate scale for PC vectors, never interpreted as RC sticks. */
+/* v4/v5: a separate scale for PC vectors, never interpreted as RC sticks. */
 #if BOARD_ROLE == BOARD_UPPER
 static uint16_t pc_ch0, pc_ch1;
 static volatile float pc_wz_rps;
@@ -81,12 +82,12 @@ static uint8_t omega_sequence_seen, last_omega_sequence;
 static uint32_t omega_sequence_tick;
 static volatile uint8_t manual_rotation_ready, rotation_reset;
 static float cycle_omega;
-static uint8_t cycle_omega_valid;
+static uint8_t cycle_omega_valid, sampled_input;
 #endif
-#if BOARD_ROLE == BOARD_UPPER
+#if BOARD_ROLE != BOARD_SINGLE
 typedef struct {
     uint32_t tick;
-    uint8_t active, aborting;
+    uint8_t active, aborting, status;
 } board_tx_lifetime_t;
 static board_tx_lifetime_t can1_tx_lifetime[3];
 #endif
@@ -163,6 +164,34 @@ static uint32_t lock_irq(void)
 }
 static void unlock_irq(uint32_t mask) { __set_PRIMASK(mask); }
 
+#if BOARD_ROLE == BOARD_UPPER
+static uint8_t nav_rc_override(void)
+{
+    int32_t x = (int32_t)key.ch0 - RC_CH_CENTER_CNT;
+    int32_t y = (int32_t)key.ch1 - RC_CH_CENTER_CNT;
+    return board_rc_input_valid() &&
+           (x > (int32_t)CHASSIS_RC_CENTER_DEADBAND || x < -(int32_t)CHASSIS_RC_CENTER_DEADBAND ||
+            y > (int32_t)CHASSIS_RC_CENTER_DEADBAND || y < -(int32_t)CHASSIS_RC_CENTER_DEADBAND);
+}
+static uint8_t nav_mode_allowed(void)
+{
+    return autonomy_allow && board_motion_enabled() && !calibrate.flag && !nav_rc_override() &&
+           !(board_rc_input_valid() && key.sw_estop) &&
+           !can_recovery[0].stage && !can_recovery[1].stage;
+}
+#endif
+uint8_t board_nav_bits(void)
+{
+#if BOARD_ROLE == BOARD_UPPER
+    if (!nav_mode_allowed()) return 0;
+    if (board_rc_switches_valid() && ((spin_ready && key.sw_spin) ||
+        (follow_selected && !follow_hold && key.rc8 < 0)))
+        return nav_upper_status() & NAV_CONFIRMED;
+    return nav_upper_status();
+#else
+    return 0;
+#endif
+}
 /* Do not hook this into pc_clear_command(): normal gimbal operations
  * also clear CMD01 and must never cancel an unrelated velocity stream. */
 void board_cancel_pc_velocity(void)
@@ -171,6 +200,9 @@ void board_cancel_pc_velocity(void)
     uint32_t mask = lock_irq();
     /* A complete CMD04 stop/release can fit between two 0x320 frames. */
     if (pc_stop_active()) disarm_manual_rotation();
+    if (nav_diag.selected)
+        nav_reset(pc_stop_active() || (board_rc_input_valid() && key.sw_estop) ? NAV_STOP :
+                  (nav_rc_override() ? NAV_RC : NAV_DISABLED));
     pc_vel_seen = pc_injecting = 0;
     pc_ch0 = pc_ch1 = RC_CH_CENTER_CNT;
     pc_wz_rps = 0;
@@ -183,7 +215,7 @@ uint8_t board_set_pc_velocity(float vx, float vy, float wz, uint32_t received_ti
 #if BOARD_ROLE == BOARD_UPPER
     uint16_t ch0, ch1;
     uint32_t mask;
-    if (!pc_velocity_encode(vx, vy, &ch0, &ch1) ||
+    if (!pc_velocity_in_range(vx, vy) ||
         !(wz >= -PC_OMEGA_LIMIT_RPS && wz <= PC_OMEGA_LIMIT_RPS)) return 0;
     mask = lock_irq();
     /* Reject queued bytes from before a physical stop/release. For an
@@ -198,15 +230,49 @@ uint8_t board_set_pc_velocity(float vx, float vy, float wz, uint32_t received_ti
     }
     if (board_motion_enabled() && (uint32_t)(HAL_GetTick() - received_tick) <= PC_COMMAND_TIMEOUT_MS)
     {
+        uint32_t effective;
+        uint8_t admitted;
+        if (autonomy_allow && !nav_mode_allowed())
+        {
+            board_cancel_pc_velocity();
+            unlock_irq(mask);
+            return 0;
+        }
+        admitted = nav_upper_cmd(vx, vy, wz, received_tick, autonomy_allow, &effective);
+        if (admitted == NAV_KEEP_PENDING)
+        {
+            unlock_irq(mask);
+            return 0;
+        }
+        if (!admitted)
+        {
+            pc_vel_seen = pc_injecting = 0;
+            pc_wz_rps = 0.0f;
+            unlock_irq(mask);
+            return 0;
+        }
+        /* Only quantize after classifying the original three float payloads. */
+        if (!pc_velocity_encode(vx, vy, &ch0, &ch1))
+        {
+            board_cancel_pc_velocity();
+            unlock_irq(mask);
+            return 0;
+        }
+        if (autonomy_allow) inhibit_follow(FOLLOW_HOLD_PC);
         pc_ch0 = ch0; pc_ch1 = ch1;
         pc_wz_rps = wz;
-        pc_vel_tick = received_tick; /* USB arrival, not dequeue time. */
+        pc_vel_tick = effective; /* Original USB arrival, never a repeated Twist. */
         pc_vel_seen = 1;
         /* A pending middle sample must not span a fresh velocity stream.
          * Actual arbitration below latches the hold, including zero speed. */
         middle_ready = 0;
     }
-    else board_cancel_pc_velocity(); /* ACK is not motion authorization. */
+    else
+    {
+        /* Retain the legacy ACK, recording reception only, never a target. */
+        nav_upper_record_rx(received_tick);
+        board_cancel_pc_velocity();
+    }
     unlock_irq(mask);
     return 1;
 #else
@@ -249,7 +315,7 @@ static uint8_t advanced(uint8_t seq, uint8_t previous)
     uint8_t delta = (uint8_t)(seq - previous);
     return delta != 0u && delta < 128u;
 }
-#if BOARD_ROLE == BOARD_UPPER
+#if BOARD_ROLE != BOARD_SINGLE
 /* Called with IRQs locked. An abort request does not make a mailbox empty;
  * wait for TME before allowing any new CAN1 traffic to overtake an old frame. */
 static uint8_t expire_can1_tx_locked(void)
@@ -263,6 +329,20 @@ static uint8_t expire_can1_tx_locked(void)
         if (!slot->active) continue;
         if (hcan1.Instance->TSR & (CAN_TSR_TME0 << i))
         {
+            /* bxCAN TSR completion bits are spaced by 8 per mailbox.
+             * TXOK/ALST/TERR describe final completion, not all retries. */
+            uint32_t done = (hcan1.Instance->TSR >> (8u * i)) & 15u;
+            if (done & 1u)
+            {
+                if (done & 4u) ++board_diag.can1_tx_arbitration;
+                if (done & 8u) ++board_diag.can1_tx_error;
+                if (slot->status)
+                {
+                    if (done & 2u) ++board_diag.status_tx_ok;
+                    else ++board_diag.status_tx_failure;
+                    if (done & 4u) ++board_diag.status_tx_arbitration;
+                }
+            }
             slot->active = slot->aborting = 0;
             continue;
         }
@@ -273,6 +353,7 @@ static uint8_t expire_can1_tx_locked(void)
         {
             slot->aborting = 1;
             ++board_diag.can1_tx_expired_count;
+            if (slot->status) ++board_diag.status_expired;
         }
         else ++board_diag.can1_tx_abort_fail_count;
     }
@@ -288,16 +369,14 @@ static uint8_t transmit(CAN_HandleTypeDef *can, uint32_t id, uint8_t data[8])
     header.RTR = CAN_RTR_DATA; header.DLC = 8;
     mask = lock_irq();
     ok =
-#if BOARD_ROLE == BOARD_UPPER
-         (can->Instance != CAN1 || expire_can1_tx_locked()) &&
-#endif
 #if BOARD_ROLE != BOARD_SINGLE
+         (can->Instance != CAN1 || expire_can1_tx_locked()) &&
          can_ready_to_send(can) &&
 #endif
          HAL_CAN_GetTxMailboxesFreeLevel(can) != 0u &&
          HAL_CAN_AddTxMessage(can, &header, data, &mailbox) == HAL_OK;
     if (!ok) ++board_tx_fail_count;
-#if BOARD_ROLE == BOARD_UPPER
+#if BOARD_ROLE != BOARD_SINGLE
     if (ok && can->Instance == CAN1)
     {
         uint8_t i;
@@ -305,10 +384,13 @@ static uint8_t transmit(CAN_HandleTypeDef *can, uint32_t id, uint8_t data[8])
             if (mailbox == (1u << i))
             {
                 can1_tx_lifetime[i].tick = HAL_GetTick();
+                can1_tx_lifetime[i].status = id == BOARD_STATUS_ID;
                 can1_tx_lifetime[i].active = 1;
                 can1_tx_lifetime[i].aborting = 0;
             }
     }
+#endif
+#if BOARD_ROLE == BOARD_UPPER
     if (!ok && can->Instance == CAN1 && id == BOARD_CHASSIS_INPUT_ID)
         ++board_diag.chassis_tx_fail_count;
     if (can->Instance == CAN1 && id == CAN_CHASSIS_ALL_ID)
@@ -327,6 +409,12 @@ static uint8_t transmit(CAN_HandleTypeDef *can, uint32_t id, uint8_t data[8])
     unlock_irq(mask);
     return ok;
 }
+#if BOARD_ROLE != BOARD_SINGLE
+uint8_t nav_transmit(uint32_t id, uint8_t data[8])
+{
+    return transmit(&hcan1, id, data);
+}
+#endif
 void board_send_motor(CAN_HandleTypeDef *can, uint32_t id, int16_t a,
                       int16_t b, int16_t c, int16_t d)
 {
@@ -397,6 +485,15 @@ void board_note_input(void)
 {
     /* Original receiver/VTM has already updated key. Do not reinterpret it. */
     input_tick = HAL_GetTick(); input_seen = 1; board_armed = 1;
+#if BOARD_ROLE == BOARD_UPPER
+    /* Catch a takeover even when it begins and ends between two CAN polls. */
+    if (autonomy_allow && nav_rc_override())
+    {
+        stop_barrier_tick = input_tick;
+        stop_barrier_valid = 1;
+        board_cancel_pc_velocity();
+    }
+#endif
 }
 void board_set_autonomy(uint8_t on)
 {
@@ -511,6 +608,7 @@ void board_capture_feedback(uint8_t index, const uint8_t data[8])
         if (feedback_seen[index] && gap > lower_diag.feedback_max_gap_ms[index])
             lower_diag.feedback_max_gap_ms[index] = gap;
         ++lower_diag.motor_rx_count[index];
+        nav_lower_feedback(index, data, HAL_GetTick());
 #endif
         memcpy(feedback_data[index], data, 8);
         feedback_tick[index] = HAL_GetTick(); feedback_seen[index] = 1;
@@ -551,6 +649,15 @@ uint8_t board_prepare_chassis_input(void)
     cycle_omega_valid = ok && !rotation_reset && chassis_input.pc_vel &&
                         !chassis_input.pause && chassis_omega_seen;
     cycle_omega = cycle_omega_valid ? chassis_omega_input : 0.0f;
+    nav_lower_cycle(ok && !rotation_reset);
+    if (sampled_input)
+    {
+        /* Lack of a complete pair is an explicit zero, never legacy decode. */
+        nav_cycle.selected = 1;
+        cycle_omega_valid = ok && nav_cycle.valid && chassis_input.pc_vel &&
+                            !chassis_input.pause && !rotation_reset;
+        cycle_omega = cycle_omega_valid ? nav_cycle.w : 0.0f;
+    }
     lower_diag.rotation_reselect = !manual_rotation_ready;
     if (ok)
     {
@@ -574,6 +681,9 @@ uint8_t board_take_chassis_reset(void)
 }
 uint8_t board_link_receive(uint32_t id, const uint8_t data[8])
 {
+#if BOARD_ROLE != BOARD_SINGLE
+    if (nav_receive(id, data)) return 1;
+#endif
 #if BOARD_ROLE == BOARD_LOWER
     if (id == BOARD_CHASSIS_INPUT_ID)
     {
@@ -588,12 +698,21 @@ uint8_t board_link_receive(uint32_t id, const uint8_t data[8])
         { board_diag.chassis_reject_reason = BOARD_CHASSIS_BAD_CHANNEL; return 1; }
         if ((flags & 0x0010u) && !pc_velocity_channels_valid((uint16_t)get16(data), (uint16_t)get16(data + 2)))
         { board_diag.chassis_reject_reason = BOARD_CHASSIS_BAD_CHANNEL; return 1; }
+        if (((flags & (NAV_PAIR | NAV_REPEAT | NAV_FAST)) && !(flags & NAV_SELECT)) ||
+            ((flags & NAV_SELECT) && ((flags & 0x0c00u) != 0x0800u ||
+             ((flags & NAV_PC) && (flags & BOARD_CHASSIS_FOLLOW_FLAG)))) ||
+            ((flags & NAV_PAIR) && !(flags & NAV_PC)) ||
+            ((flags & NAV_REPEAT) && !(flags & NAV_PAIR)))
+        { board_diag.chassis_reject_reason = BOARD_CHASSIS_BAD_CHANNEL; return 1; }
         if (chassis_sequence_seen && fresh(chassis_tick, BOARD_LINK_TIMEOUT_MS) &&
             !advanced(data[6], last_chassis_sequence))
         { board_diag.chassis_reject_reason = BOARD_CHASSIS_OLD_SEQUENCE; return 1; }
         /* After a LOWER-only reset, disable or CAN gap, a held bit is
          * not a new switch action. Wait for a valid rotation-free snapshot.
          * This interlock concerns manual rotation only, never PC velocity. */
+        nav_lower_input(data, flags, board_motion_enabled());
+        if (sampled_input || (flags & NAV_SELECT)) chassis_omega_seen = 0;
+        sampled_input = (flags & NAV_SELECT) != 0;
         rotation_reset = (flags & 0x0400u) != 0u;
         if (!board_motion_enabled() || !(flags & 0x0800u) || rotation_reset)
             manual_rotation_ready = 0;
@@ -607,13 +726,13 @@ uint8_t board_link_receive(uint32_t id, const uint8_t data[8])
             chassis_omega_seen = 0;
         chassis_input.ch0 = (uint16_t)get16(data);
         chassis_input.ch1 = (uint16_t)get16(data + 2);
-        chassis_input.sw = flags & 3u;
+        chassis_input.sw = sampled_input ? 0u : (flags & 3u);
         chassis_input.pause = (flags & BOARD_CHASSIS_SPIN_FLAG) != 0u;
         /* On LOWER only, btn_l is the decoded follow request, never ch9. */
         chassis_input.btn_l = (flags & BOARD_CHASSIS_FOLLOW_FLAG) != 0u;
         /* bit4（原 W 键）改作 PC 速度标记：上板只在把 PC 速度注入 ch0/ch1
          * 时置 1。bit5（原 S 键）是 PC 速度坐标系：1=云台系、0=车体系。
-         * bit6~9 仍为保留位忽略。 */
+         * v5 的 bit6~9 由 nav_lower_input 解释。 */
         chassis_input.pc_vel = (flags >> 4) & 1u;
         chassis_input.pc_vel_gimbal = chassis_input.pc_vel && (flags & 0x0020u);
         if (flags & 0x0400u) chassis_reset_pending = 1;
@@ -631,6 +750,7 @@ uint8_t board_link_receive(uint32_t id, const uint8_t data[8])
     }
     if (id == BOARD_CHASSIS_OMEGA_ID)
     {
+        if (sampled_input) return 1;
         /* PC 角速度（CMD05 的 wz）。int16、单位 0.001 rad/s，±32 rad/s 量程。
          * 与 0x321 同格式：data[2] 使能、data[3] 序号、魔数 + 校验。 */
         if (data[2] > 1u || data[4] != BOARD_PROTOCOL_VERSION ||
@@ -665,9 +785,22 @@ uint8_t board_link_receive(uint32_t id, const uint8_t data[8])
     {
         if (data[0] != BOARD_PROTOCOL_VERSION || (data[2] & 0xE0u) ||
             data[3] != 0x4Cu || data[4] != 0x4Fu || data[5] != 0x57u ||
-            data[6] != 0 || data[7] != checksum(data)) return 1;
+            data[6] != 0)
+        { ++board_diag.status_bad_format; return 1; }
+        if (data[7] != checksum(data))
+        { ++board_diag.status_bad_checksum; return 1; }
         if (status_sequence_seen && fresh(status_tick, BOARD_LINK_TIMEOUT_MS) &&
-            !advanced(data[1], last_status_sequence)) return 1;
+            !advanced(data[1], last_status_sequence))
+        { ++board_diag.status_old_seq; return 1; }
+        if (status_sequence_seen)
+        {
+            uint32_t gap = HAL_GetTick() - status_tick;
+            if (gap > board_diag.status_max_gap_ms) board_diag.status_max_gap_ms = gap;
+            if (status_seen && gap > BOARD_LINK_TIMEOUT_MS) ++board_diag.status_timeouts;
+        }
+        ++board_diag.status_rx;
+        board_diag.status_last_ms = HAL_GetTick();
+        board_diag.status_seq = data[1];
         last_status_sequence = data[1]; status_sequence_seen = 1;
         board_remote_motor_mask = data[2];
         status_tick = HAL_GetTick(); status_seen = 1; ++board_rx_count;
@@ -688,7 +821,7 @@ void board_link_poll(void)
     {
         uint32_t mask = lock_irq();
         disarm_manual_rotation();
-        pc_injecting = 0;
+        board_cancel_pc_velocity();
         unlock_irq(mask);
     }
 #else
@@ -696,11 +829,16 @@ void board_link_poll(void)
     {
         uint32_t mask = lock_irq();
         chassis_enable = manual_rotation_ready = chassis_omega_seen = 0;
+        if (nav_diag.selected) nav_reset(NAV_BUS);
         unlock_irq(mask);
     }
 #endif
 #endif
     ++board_diag.poll_count;
+    /* Count controller error-state transitions separately from enqueue
+     * failures. LEC/TEC/REC polling cannot count every individual bus error. */
+    if (board_diag.can1_esr != hcan1.Instance->ESR &&
+        (hcan1.Instance->ESR & 0xffff0077u)) ++board_diag.can1_error_events;
     board_diag.can1_esr = hcan1.Instance->ESR;
     board_diag.can1_hal_error = hcan1.ErrorCode;
     board_armed = board_motion_enabled();
@@ -714,6 +852,17 @@ void board_link_poll(void)
         if (poll_seen && gap > board_diag.poll_max_gap_ms) board_diag.poll_max_gap_ms = gap;
         previous_poll = now; poll_seen = 1;
         (void)expire_can1_tx_locked();
+        if (status_seen && !fresh(status_tick, BOARD_LINK_TIMEOUT_MS))
+        {
+            ++board_diag.status_timeouts;
+            status_seen = 0;
+            if (autonomy_allow) board_cancel_pc_velocity();
+        }
+        nav_upper_select(nav_mode_allowed(), pc_get_velocity_frame(),
+                         board_rc_switches_valid() && ((spin_ready && key.sw_spin) ||
+                          (follow_selected && !follow_hold && key.rc8 < 0)));
+        if (autonomy_allow && pc_vel_seen && !nav_upper_usable())
+            pc_vel_seen = pc_injecting = 0;
         board_diag.can1_mcr = hcan1.Instance->MCR;
         board_diag.can1_tsr = hcan1.Instance->TSR;
         for (i = 0; i < 7; ++i)
@@ -823,7 +972,14 @@ void board_link_poll(void)
         if (stop_barrier_valid && !fresh(stop_barrier_tick, PC_COMMAND_TIMEOUT_MS))
             stop_barrier_valid = 0;
         if (pc_vel_seen && (!enabled || !fresh(pc_vel_tick, PC_COMMAND_TIMEOUT_MS)))
-            board_cancel_pc_velocity();
+        {
+            if (enabled && autonomy_allow)
+            {
+                nav_upper_expired();
+                pc_vel_seen = pc_injecting = 0;
+            }
+            else board_cancel_pc_velocity();
+        }
         if (enabled && pc_vel_seen)
         {
             /* 遥控器优先：摇杆离开中位（会产生真实平移速度）时，PC 让位，
@@ -882,25 +1038,25 @@ void board_link_poll(void)
         else if (follow_hold & FOLLOW_HOLD_PATROL) board_diag.rotation_mode = ROTATION_PATROL_HOLD;
         else if (!switches_live || snapshot.rc8 != 0) board_diag.rotation_mode = ROTATION_RESELECT;
         else board_diag.rotation_mode = ROTATION_FREE;
-        /* v4 only: bit4 selects the PC disk, bit5 selects its frame.
-         * Both boards must agree on the version before decoding. */
+        /* v5 bit6 also requests negotiation at idle. Never send a paired
+         * command as a legacy one if negotiation or authority was lost. */
         flags = (BOARD_PROTOCOL_VERSION << 12) | (enabled << 11) | ((reset != 0) << 10) |
-                (0u << 9) | (0u << 8) |
-                (0u << 7) | (0u << 6) |
+                (enabled && !reset && autonomy_allow ? nav_upper_flags(pc_vel_active) : 0u) |
                 ((pc_vel_gimbal != 0u) << 5) | ((pc_vel_active != 0u) << 4) |
                 (follow ? BOARD_CHASSIS_FOLLOW_FLAG : 0u) |
                 (spin ? BOARD_CHASSIS_SPIN_FLAG : 0u) |
                 /* ch6(SwA) 已改作上板巡逻开关，不能再用它切换下板模式：
                  * SwA 默认位会把下板切进键鼠模式，摇杆和小陀螺全部失效。
                  * 强制 sw=0（遥控模式），下板始终响应摇杆。 */
-                (0u & 3u);
+                (0u & 3u); /* v5 sampled flags already carry rx_seq[1:0]. */
         put16(data, (int16_t)snapshot.ch0); put16(data + 2, (int16_t)snapshot.ch1);
         put16(data + 4, (int16_t)flags); data[6] = input_seq + 1u; data[7] = checksum(data);
         /* Never start 0x322 ahead of a failed takeover snapshot. */
         pc_injecting = 0;
         if (transmit(&hcan1, BOARD_CHASSIS_INPUT_ID, data))
         {
-            pc_injecting = pc_vel_active && !spin && !reset;
+            pc_injecting = pc_vel_active && !spin && !reset && !autonomy_allow;
+            if (flags & NAV_PAIR) nav_upper_sent(data);
             uint32_t gap = (uint32_t)(now - input_tx_tick);
             if (input_started && gap > board_diag.chassis_tx_max_gap_ms)
                 board_diag.chassis_tx_max_gap_ms = gap;
@@ -910,9 +1066,8 @@ void board_link_poll(void)
         }
         unlock_irq(mask);
     }
-    /* 只在 PC 速度有效期内发角速度帧：总线 1Mbps 已经接近饱和，
-     * 常发会挤掉下板的 0x32F 状态帧（下板自动重传是关的，仲裁失败即丢）。
-     * en 转 0 后停发，下板靠 200ms 新鲜度超时 + 使能位回落，不需要常发零帧。 */
+    /* Only the RC-authorized legacy path uses 0x322. In sampled mode
+     * wz travels atomically with the selected translation in 0x323. */
     uint32_t omega_mask = lock_irq();
     const uint8_t omega_en_now = pc_injecting && board_motion_enabled() && board_pc_vel_seen();
     if (omega_en_now == 0u) omega_started = 0;   /* 下次需要时立刻发 */
@@ -960,9 +1115,14 @@ void board_link_poll(void)
         { yaw_seq++; yaw_tx_tick = now; yaw_started = 1; }
     }
 #else
-    static uint8_t yaw_started, status_started, status_seq;
-    static uint32_t yaw_tx_tick, status_tx_tick;
+    static uint8_t yaw_started, status_started, status_seq, feedback_started;
+    static uint32_t yaw_tx_tick, status_tx_tick, feedback_due;
 #if BOARD_ROLE == BOARD_LOWER
+    {
+        uint32_t mask = lock_irq();
+        (void)expire_can1_tx_locked();
+        unlock_irq(mask);
+    }
     lower_diag.motion_enabled = board_motion_enabled();
     lower_diag.yaw_enabled = board_yaw_enabled();
     lower_diag.can2_state = hcan2.State; lower_diag.can2_error = hcan2.ErrorCode;
@@ -975,23 +1135,51 @@ void board_link_poll(void)
         CAN_cmd_yaw(yaw_command);
         /* No chassis current here: the original local CHASSIS_TASK is its sole writer. */
     }
+    /* Give status the first available slot and retry on the next poll if
+     * busy. Phase the raw yaw feedback away from the status deadline. */
     if (!status_started || (uint32_t)(now - status_tx_tick) >= BOARD_STATUS_PERIOD_MS)
     {
-        uint8_t data[8], valid, i;
+        uint8_t data[8] = {0}, i;
         uint32_t mask = lock_irq();
-        valid = feedback_seen[4] && fresh(feedback_tick[4], BOARD_MOTOR_TIMEOUT_MS);
-        memcpy(data, feedback_data[4], 8);
-        unlock_irq(mask);
-        status_started = 1; status_tx_tick = now;
-        if (valid) transmit(&hcan1, BOARD_YAW_FEEDBACK_ID, data);
-        memset(data, 0, sizeof(data));
-        data[0] = BOARD_PROTOCOL_VERSION; data[1] = ++status_seq;
+        data[0] = BOARD_PROTOCOL_VERSION; data[1] = status_seq + 1u;
         for (i = 0; i < 5; ++i)
             if (feedback_seen[i] && fresh(feedback_tick[i], BOARD_MOTOR_TIMEOUT_MS))
                 data[2] |= 1u << i;
         data[3] = 0x4C; data[4] = 0x4F; data[5] = 0x57;
         data[7] = checksum(data); board_remote_motor_mask = data[2];
-        transmit(&hcan1, BOARD_STATUS_ID, data);
+        ++board_diag.status_attempt;
+        if (transmit(&hcan1, BOARD_STATUS_ID, data))
+        {
+            uint32_t gap = now - status_tx_tick;
+            if (status_started && gap > board_diag.status_max_gap_ms)
+                board_diag.status_max_gap_ms = gap;
+            ++board_diag.status_queued;
+            board_diag.status_seq = ++status_seq;
+            board_diag.status_last_ms = now;
+            status_started = 1; status_tx_tick = now;
+            if (!feedback_started)
+            { feedback_started = 1; feedback_due = now + BOARD_STATUS_PERIOD_MS / 2u; }
+        }
+        else if (!HAL_CAN_GetTxMailboxesFreeLevel(&hcan1)) ++board_diag.status_busy;
+        else ++board_diag.status_error;
+        unlock_irq(mask);
+    }
+    if (feedback_started && (int32_t)(now - feedback_due) >= 0)
+    {
+        uint8_t data[8], valid;
+        uint32_t mask = lock_irq();
+        valid = feedback_seen[4] && fresh(feedback_tick[4], BOARD_MOTOR_TIMEOUT_MS);
+        memcpy(data, feedback_data[4], 8);
+        if (!valid || transmit(&hcan1, BOARD_YAW_FEEDBACK_ID, data))
+            feedback_due = now + BOARD_STATUS_PERIOD_MS;
+        unlock_irq(mask);
+    }
+#endif
+#if BOARD_ROLE != BOARD_SINGLE
+    {
+        uint32_t mask = lock_irq();
+        nav_service();
+        unlock_irq(mask);
     }
 #endif
 }

@@ -130,8 +130,8 @@ def vectors(u, l):
         x, y = f32(vx), f32(vy)
         w = (-2.53, 1.0, 2.53, -1.0)[i % 4]
         a = u.upper(t, vel(x, y, w), sbus())
-        assert a[16] == 0 and flags(a) == 0x4810 and a[:8] == checked(a[:8]), (i, x, y, a.hex())
-        assert a[8:16] == checked(a[8:16]) and a[12] == 4
+        assert a[16] == 0 and flags(a) == 0x5810 and a[:8] == checked(a[:8]), (i, x, y, a.hex())
+        assert a[8:16] == checked(a[8:16]) and a[12] == 5
         b = l.lower(t, a[:8], a[8:16])
         assert b[:4] == bytes([1, 0, 1, 0])
         dx, dy = xy(b)
@@ -160,7 +160,7 @@ def manual(u, l, old=None):
         rc = sbus(ch0, ch1)
         a = u.upper(t, radio=rc)
         b = l.lower(t, a[:8], angle=(0, 90, -90, 180)[i % 4])
-        assert flags(a) == 0x4800 and struct.unpack('>HH', a[:4]) == (ch0, ch1)
+        assert flags(a) == 0x5800 and struct.unpack('>HH', a[:4]) == (ch0, ch1)
         assert not b[2] and xy(b) == (ref(ch1), -ref(ch0)), (ch0, ch1, xy(b))
         if old:
             v3 = old[0].upper(t, radio=rc)
@@ -168,7 +168,7 @@ def manual(u, l, old=None):
             assert flags(v3) == 0x3800 and v3[:4] == a[:4]
             assert before[:44] == b[:44], (ch0, ch1, before.hex(), b.hex())
     print(f'Manual: {len(pairs)} real SBUS combinations, all 2048 codes/axis; '
-          + ('v3/v4 bit-identical targets, ramp and wheel mix' if old else 'v3 formula matched'))
+          + ('v3/v5 bit-identical targets, ramp and wheel mix' if old else 'v3 formula matched'))
 
 
 def safety(u, l):
@@ -176,7 +176,7 @@ def safety(u, l):
     on, off = cmd(4, b'\1'), cmd(4, b'\0')
     a = u.upper(100, vel(1.8, 2.4, 2.53), radio)
     can, omega = a[:8], a[8:16]
-    assert flags(a) == 0x4810 and a[16:19] == bytes([0, 1, 1])
+    assert flags(a) == 0x5810 and a[16:19] == bytes([0, 1, 1])
     assert abs(struct.unpack_from('<f', l.lower(100, can, omega), 16)[0] - 2.53) < .0011
     assert l.lower(130)[0] and l.lower(200)[0]  # lost frames, age <=100
     assert not l.lower(201)[0]
@@ -189,7 +189,7 @@ def safety(u, l):
     assert u.upper(300, radio=radio)[17]
     assert not u.upper(301, radio=radio, poll=False)[17]
     b = u.upper(310, radio=radio)
-    assert flags(b) == 0x4800 and not any(b[8:16])
+    assert flags(b) == 0x5800 and not any(b[8:16])
     assert not u.upper(320, vel(1), radio, queued=True)[17]
     assert u.upper(515, radio=radio, drain=True)[17]
     assert not u.upper(521, radio=radio)[17]  # age from ISR, not parser
@@ -200,11 +200,11 @@ def safety(u, l):
     z = u.upper(760, on, radio)
     assert z[17:20] == bytes([0, 0, 1]) and not flags(z) & 0x810
     assert u.upper(770, vel(2), radio)[16] == 3
-    assert flags(u.upper(780, off, radio)) == 0x4800
+    assert flags(u.upper(780, off, radio)) == 0x5800
     assert u.upper(800, vel(2), radio)[17]
     u.upper(805, vel(1), queued=True, poll=False)
     assert u.upper(810, vel(2), sbus(stop=True))[16] == 3
-    assert flags(u.upper(820, radio=radio)) == 0x4800
+    assert flags(u.upper(820, radio=radio)) == 0x5800
     z = u.upper(830, radio=radio, drain=True)
     assert z[16:18] == bytes([3, 0])
     assert u.upper(840, vel(2), radio)[17]
@@ -213,54 +213,56 @@ def safety(u, l):
     assert not u.upper(870, radio=sbus(failsafe=True))[17]
     u.upper(880, radio=radio)
     z = u.upper(900, vel(1), sbus(ch1=1045))
-    assert flags(z) == 0x4800 and z[2:4] == (1045).to_bytes(2, 'big')
-    assert flags(u.upper(910, radio=sbus(ch1=1044))) == 0x4810
-    assert flags(u.upper(920, cmd(8, b'\1'), radio)) == 0x4800
-    assert flags(u.upper(930, vel(2), radio)) == 0x4830
-    assert flags(u.upper(940, cmd(8, b'\0'), radio)) == 0x4800
+    assert flags(z) == 0x5800 and z[2:4] == (1045).to_bytes(2, 'big')
+    assert flags(u.upper(910, radio=sbus(ch1=1044))) == 0x5810
+    assert flags(u.upper(920, cmd(8, b'\1'), radio)) == 0x5800
+    assert flags(u.upper(930, vel(2), radio)) == 0x5830
+    assert flags(u.upper(940, cmd(8, b'\0'), radio)) == 0x5800
     assert not u.upper(1080, vel(1))[17]  # missing RC and no authorization
     u.upper(1100, cmd(9, b'\1'))
-    assert flags(u.upper(1110, vel(3))) == 0x4810
+    # Neither a peer nor a locked clock: negotiate, without a legacy fallback.
+    z = u.upper(1110, vel(3))
+    assert flags(z) == 0x5840 and z[16] == 3 and not z[17] and not any(z[8:16])
     assert not u.upper(1120, cmd(9, b'\0'))[17]
-    assert flags(u.upper(1130, radio=radio)) == 0x4800
+    assert flags(u.upper(1130, radio=radio)) == 0x5800
     assert u.upper(1140, vel(1), radio)[17]
     for _ in range(8):
         u.upper(1141, bytes(64), queued=True, poll=False)
     assert not u.upper(1150, radio=radio, drain=True)[17]  # RX overflow
-    assert flags(u.upper(1160, vel(1, 0, -10), radio)) == 0x4810
+    assert flags(u.upper(1160, vel(1, 0, -10), radio)) == 0x5810
     assert not u.upper(1270)[17]  # RC timeout, no autonomous authorization
-    assert flags(u.upper(1280, radio=radio)) == 0x4800
+    assert flags(u.upper(1280, radio=radio)) == 0x5800
     assert u.upper(1290, vel(2), radio)[17]
     z = u.upper(1300, on + off, radio)
-    assert not z[17] and flags(z) == 0x4800
+    assert not z[17] and flags(z) == 0x5800
     assert u.upper(0xfffffff0, vel(3, 0, 10), radio)[17]
     assert u.upper(184, radio=radio)[17] and not u.upper(185, radio=radio)[17]
     # Reject an invalid vector even if the checksum, version and seq are OK.
-    def frame(seq, bits=0x4810, c0=1024, c1=1364):
+    def frame(seq, bits=0x5810, c0=1024, c1=1364):
         return checked(struct.pack('>HHHB', c0, c1, bits, seq))
     assert l.lower(220, frame(2, c0=4, c1=2044))[:2] == bytes([0, 3])
     assert l.lower(221, frame(2, 0x3810))[:2] == bytes([0, 1])
-    assert l.lower(222, frame(2, 0x4800), omega)[2] == 0
+    assert l.lower(222, frame(2, 0x5800), omega)[2] == 0
     assert xy(l.lower(232, frame(3)), 16)[0] == 0  # no old wz on takeover
     assert l.lower(242, frame(3))[1] == 4
     assert not l.lower(333, frame(4, 0x3810))[0]  # old peer cannot renew
     z = l.lower(340, frame(4), checked(omega[:3] + b'\x02' + omega[4:]))
     assert abs(xy(z, 16)[0] - 2.53) < .0011
-    assert not l.lower(350, frame(5, 0x4000))[0]
+    assert not l.lower(350, frame(5, 0x5000))[0]
     assert xy(l.lower(360, frame(6)), 16)[0] == 0
     over = checked(struct.pack('>h', 10001) + omega[2:3] + bytes([3]) + omega[4:])
     assert xy(l.lower(370, frame(7), over), 16)[0] == 0
     z = l.lower(380, frame(8), checked(omega[:3] + bytes([4]) + omega[4:]))
     assert abs(xy(z, 16)[0] - 2.53) < .0011
-    assert xy(l.lower(390, frame(9, 0x4830)), 16)[0] == 0
-    assert l.lower(400, frame(10, 0x4820))[2:4] == bytes(2)
+    assert xy(l.lower(390, frame(9, 0x5830)), 16)[0] == 0
+    assert l.lower(400, frame(10, 0x5820))[2:4] == bytes(2)
     print('Gates: rejection, queue age, rollover, radio, stops, USB, takeover, CMD08/09, loss and stale wz passed')
 
 
 def wheels(l):
     # Actual ramp and wheel mixer with a fixed input. No physical RPM inferred.
     for i in range(2200):
-        frame = checked(struct.pack('>HHHB', 1024, 2044, 0x4810, (i//10) & 255))
+        frame = checked(struct.pack('>HHHB', 1024, 2044, 0x5810, (i//10) & 255))
         out = l.lower(i, frame if i % 10 == 0 else b'')
     assert xy(out, 20) == (3, 0)
     stall = l.lower(2199, stall=True)
@@ -269,7 +271,7 @@ def wheels(l):
     assert all(abs(abs(w) - .707*3*19.20320856/.075) < .002 for w in wheels)
     assert all(w*s > 0 for w, s in zip(wheels, (1,-1,1,-1)))
     for i in range(2200, 4210):
-        frame = checked(struct.pack('>HHHB', 1024, 1024, 0x4810, (i//10) & 255))
+        frame = checked(struct.pack('>HHHB', 1024, 1024, 0x5810, (i//10) & 255))
         out = l.lower(i, frame if i % 10 == 0 else b'')
     assert xy(out, 20) == (0, 0)
     print('Ramp, wheel mix, zero passed. Stall: PI 8192, 80 W estimate, limit 60 W -> 6144')
@@ -298,7 +300,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--baseline', type=Path, help='pre-upgrade source directory (v3)')
     args = ap.parse_args()
-    up, low = [compile_role(i, ROOT, 'v4_'+str(i)) for i in (1, 2)]
+    up, low = [compile_role(i, ROOT, 'v5_'+str(i)) for i in (1, 2)]
     old = None
     if args.baseline:
         old = [M4(compile_role(i, args.baseline.resolve(), 'v3_'+str(i))) for i in (1, 2)]
@@ -307,9 +309,9 @@ def main():
         v3 = old[0].upper(100, vel(1), sbus())
         assert flags(v3) == 0x3810
         assert M4(low).lower(100, v3[:8])[:2] == b'\0\1'
-        print('Mixed versions: both real v3/v4 directions rejected')
+        print('Mixed versions: both real v3/v5 directions rejected')
         transitions(M4(BUILD / 'v3_2.axf'), 3)
-    transitions(M4(low), 4)
+    transitions(M4(low), 5)
     safety(M4(up), M4(low))
     vectors(M4(up), M4(low))
     manual(M4(up), M4(low), old)

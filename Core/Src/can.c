@@ -47,7 +47,7 @@ void MX_CAN1_Init(void)
   hcan1.Init.TimeTriggeredMode = DISABLE;
   hcan1.Init.AutoBusOff = DISABLE;
   hcan1.Init.AutoWakeUp = DISABLE;
-#if BOARD_ROLE == BOARD_UPPER
+#if BOARD_ROLE != BOARD_SINGLE
   /* RM0090: one-shot mode also drops a frame on arbitration loss.
    * CAN1 carries board control alongside higher-priority motor traffic.
    * board_link.c bounds pending frames before enabling this retry policy. */

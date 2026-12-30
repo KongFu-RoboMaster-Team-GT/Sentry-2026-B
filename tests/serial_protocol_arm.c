@@ -155,7 +155,7 @@ static void test_serial_protocol(void)
     CHECK(get_float(p+4)==0 && get_float(p+8)==0 && get_float(p+12)==0);
     /* data[15] 诊断位：本例必置 bit4（急停锁存）。bit5=下板在线，取决于该角色
      * 是否收到 0x32F（SINGLE/LOWER 测试夹具里新鲜，UPPER 夹具里未必），
-     * 因此只断"必置位"和"高位未用"，不锁死整字节。 */
+     * 因此只断"必置位"和"停机时高位清零"，不锁死整字节。 */
     CHECK(p[16]==0x02 && p[17]==0x40 && p[18]==0 &&
           (p[19] & 0x10) != 0 && (p[19] & 0xC0) == 0);
     pc_tx_pop();
