@@ -45,9 +45,26 @@ static volatile uint8_t chassis_reset_pending;
  *   rc_estop_last_valid 上一拍「遥控是否在线」——也就是上一拍的状态可不可信。
  *                       遥控离线期间 rc_estop 是陈旧值，绝不能当成人松手。
  * 两个计数只给 Keil Watch 诊断用（statics 在 Watch 窗口按名字加），不进任何帧。 */
-static uint8_t rc_estop_last, rc_estop_last_valid;
+static uint8_t rc_estop_last;
+static volatile uint8_t rc_estop_last_valid;
 static volatile uint8_t rc_switches_seen;
 static volatile uint32_t rc_switches_tick;
+
+/* Decisions are made on physical receiver edges, never on an old key
+ * value sampled after a timeout. IRQs are locked by each caller. */
+static volatile uint8_t follow_hold, middle_ready, follow_selected, spin_ready;
+
+static void disarm_manual_rotation(void)
+{
+    middle_ready = follow_selected = spin_ready = 0;
+}
+
+static void inhibit_follow(uint8_t reason)
+{
+    follow_hold |= reason;
+    middle_ready = follow_selected = 0;
+    /* An explicit spin remains available during PC control and patrol. */
+}
 static volatile uint32_t rc_estop_release_count, rc_estop_release_blocked_count;
 #endif
 static uint8_t feedback_data[5][8], feedback_seen[5];
@@ -61,6 +78,10 @@ static volatile float chassis_omega_input;
 static volatile uint32_t chassis_omega_tick;
 static volatile uint8_t chassis_omega_seen;
 static uint8_t omega_sequence_seen, last_omega_sequence;
+static uint32_t omega_sequence_tick;
+static volatile uint8_t manual_rotation_ready, rotation_reset;
+static float cycle_omega;
+static uint8_t cycle_omega_valid;
 #endif
 #if BOARD_ROLE == BOARD_UPPER
 typedef struct {
@@ -148,6 +169,8 @@ void board_cancel_pc_velocity(void)
 {
 #if BOARD_ROLE == BOARD_UPPER
     uint32_t mask = lock_irq();
+    /* A complete CMD04 stop/release can fit between two 0x320 frames. */
+    if (pc_stop_active()) disarm_manual_rotation();
     pc_vel_seen = pc_injecting = 0;
     pc_ch0 = pc_ch1 = RC_CH_CENTER_CNT;
     pc_wz_rps = 0;
@@ -179,6 +202,9 @@ uint8_t board_set_pc_velocity(float vx, float vy, float wz, uint32_t received_ti
         pc_wz_rps = wz;
         pc_vel_tick = received_tick; /* USB arrival, not dequeue time. */
         pc_vel_seen = 1;
+        /* A pending middle sample must not span a fresh velocity stream.
+         * Actual arbitration below latches the hold, including zero speed. */
+        middle_ready = 0;
     }
     else board_cancel_pc_velocity(); /* ACK is not motion authorization. */
     unlock_irq(mask);
@@ -192,14 +218,8 @@ uint8_t board_set_pc_velocity(float vx, float vy, float wz, uint32_t received_ti
 uint8_t board_pc_omega_fresh(float *out)
 {
 #if BOARD_ROLE == BOARD_LOWER
-    /* Check command owner and motion enable in the same snapshot. */
-    uint8_t ok;
-    uint32_t mask = lock_irq();
-    ok = (board_motion_enabled() && chassis_input.pc_vel && chassis_omega_seen &&
-          (uint32_t)(HAL_GetTick() - chassis_omega_tick) <= PC_COMMAND_TIMEOUT_MS) ? 1u : 0u;
-    if (ok && out) *out = chassis_omega_input;
-    unlock_irq(mask);
-    return ok;
+    if (cycle_omega_valid && out) *out = cycle_omega;
+    return cycle_omega_valid;
 #else
     (void)out;
     return 0u;
@@ -326,8 +346,15 @@ void board_send_motor(CAN_HandleTypeDef *can, uint32_t id, int16_t a,
     transmit(can, id, data);
 }
 #if BOARD_ROLE == BOARD_UPPER
-void board_note_rc_switches(uint8_t valid)
+void board_note_rc_switches(uint8_t valid, uint8_t swc_valid)
 {
+    uint32_t mask = lock_irq();
+    if (!valid || !board_rc_switches_valid())
+    {
+        /* A failsafe-synthesized stop is never a physical release edge. */
+        rc_estop_last_valid = 0;
+        disarm_manual_rotation();
+    }
     rc_switches_tick = HAL_GetTick();
     rc_switches_seen = valid;
     if (valid && (key.sw_estop || radio_stop))
@@ -338,6 +365,28 @@ void board_note_rc_switches(uint8_t valid)
     }
     if (valid) radio_stop = key.sw_estop;
     if (!valid && !autonomy_allow) board_cancel_pc_velocity();
+
+    if (valid && key.sw_patrol) inhibit_follow(FOLLOW_HOLD_PATROL);
+    if (!valid || !swc_valid || key.sw_estop || board_rc_estop_active() ||
+        pc_stop_active() || calibrate.flag ||
+        can_recovery[0].stage)
+    {
+        disarm_manual_rotation();
+    }
+    else
+    {
+        /* Only a fresh, safe non-down sample can prepare a later down edge.
+         * A held down switch after boot, stop or link loss is inert. */
+        if (!key.sw_spin) spin_ready = 1;
+        if (key.rc8 >= 0) follow_selected = 0;
+        if (key.rc8 < 0 && middle_ready && !key.sw_patrol && !board_pc_vel_seen())
+        {
+            follow_hold = 0;
+            follow_selected = 1;
+        }
+        middle_ready = key.rc8 == 0 && !key.sw_patrol && !board_pc_vel_seen();
+    }
+    unlock_irq(mask);
 }
 uint8_t board_rc_switches_valid(void)
 {
@@ -405,6 +454,9 @@ uint8_t board_motion_enabled(void)
     if (autonomy_allow) return 1u;
     return input_seen && fresh(input_tick, BOARD_RC_TIMEOUT_MS);
 #else
+#if BOARD_ROLE == BOARD_LOWER
+    if (can_recovery[0].stage || can_recovery[1].stage) return 0;
+#endif
     return chassis_seen && chassis_enable && fresh(chassis_tick, BOARD_LINK_TIMEOUT_MS);
 #endif
 }
@@ -492,10 +544,18 @@ uint8_t board_prepare_chassis_input(void)
         lower_diag.last_input_loss_age_ms = lower_diag.input_age_ms;
     }
     was_enabled = ok;
-    if (!ok) chassis_omega_seen = 0;
+    if (!ok) chassis_omega_seen = manual_rotation_ready = 0;
+    if (!fresh(chassis_omega_tick, PC_COMMAND_TIMEOUT_MS)) chassis_omega_seen = 0;
+    /* Snapshot 0x320 and 0x322 together. The next CAN ISR belongs to the
+     * next control cycle, even if it interrupts the wheel calculations. */
+    cycle_omega_valid = ok && !rotation_reset && chassis_input.pc_vel &&
+                        !chassis_input.pause && chassis_omega_seen;
+    cycle_omega = cycle_omega_valid ? chassis_omega_input : 0.0f;
+    lower_diag.rotation_reselect = !manual_rotation_ready;
     if (ok)
     {
-        key = chassis_input; /* One coherent snapshot per local 1ms iteration. */
+        key = chassis_input;
+        if (!manual_rotation_ready) key.pause = key.btn_l = 0;
         lower_diag.ch0 = key.ch0; lower_diag.ch1 = key.ch1; lower_diag.mode = key.sw;
     }
     unlock_irq(mask);
@@ -531,15 +591,24 @@ uint8_t board_link_receive(uint32_t id, const uint8_t data[8])
         if (chassis_sequence_seen && fresh(chassis_tick, BOARD_LINK_TIMEOUT_MS) &&
             !advanced(data[6], last_chassis_sequence))
         { board_diag.chassis_reject_reason = BOARD_CHASSIS_OLD_SEQUENCE; return 1; }
-        /* A delayed 0x322 cannot carry across a disable, manual takeover
-         * or a link gap, even when its own 200 ms TTL has not expired. */
+        /* After a LOWER-only reset, disable or CAN gap, a held bit is
+         * not a new switch action. Wait for a valid rotation-free snapshot.
+         * This interlock concerns manual rotation only, never PC velocity. */
+        rotation_reset = (flags & 0x0400u) != 0u;
+        if (!board_motion_enabled() || !(flags & 0x0800u) || rotation_reset)
+            manual_rotation_ready = 0;
+        if ((flags & 0x0800u) && !rotation_reset && !can_recovery[0].stage && !can_recovery[1].stage &&
+            !(flags & (BOARD_CHASSIS_SPIN_FLAG | BOARD_CHASSIS_FOLLOW_FLAG)))
+            manual_rotation_ready = 1;
+        /* Never reuse wz across a change of owner or frame. */
         if ((flags & 0x0810u) != 0x0810u || !chassis_input.pc_vel || !board_motion_enabled() ||
+            rotation_reset || (flags & BOARD_CHASSIS_SPIN_FLAG) || chassis_input.pause ||
             chassis_input.pc_vel_gimbal != ((flags >> 5) & 1u))
             chassis_omega_seen = 0;
         chassis_input.ch0 = (uint16_t)get16(data);
         chassis_input.ch1 = (uint16_t)get16(data + 2);
         chassis_input.sw = flags & 3u;
-        chassis_input.pause = (flags >> 2) & 1u;
+        chassis_input.pause = (flags & BOARD_CHASSIS_SPIN_FLAG) != 0u;
         /* On LOWER only, btn_l is the decoded follow request, never ch9. */
         chassis_input.btn_l = (flags & BOARD_CHASSIS_FOLLOW_FLAG) != 0u;
         /* bit4（原 W 键）改作 PC 速度标记：上板只在把 PC 速度注入 ch0/ch1
@@ -568,12 +637,14 @@ uint8_t board_link_receive(uint32_t id, const uint8_t data[8])
             data[5] != 0x5Cu || data[6] != 0x3Au || data[7] != checksum(data)) return 1;
         if (get16(data) < -(int16_t)(PC_OMEGA_LIMIT_RPS * 1000.0f) ||
             get16(data) > (int16_t)(PC_OMEGA_LIMIT_RPS * 1000.0f)) return 1;
-        if (omega_sequence_seen && fresh(chassis_omega_tick, BOARD_LINK_TIMEOUT_MS) &&
+        if (omega_sequence_seen && fresh(omega_sequence_tick, PC_COMMAND_TIMEOUT_MS) &&
             !advanced(data[3], last_omega_sequence)) return 1;
         chassis_omega_input = (float)(int16_t)get16(data) * 0.001f;
-        if (!data[2] || !chassis_input.pc_vel || !board_motion_enabled()) chassis_omega_seen = 0;
+        if (!data[2] || !chassis_input.pc_vel || chassis_input.pause ||
+            rotation_reset || !board_motion_enabled()) chassis_omega_seen = 0;
         else { chassis_omega_tick = HAL_GetTick(); chassis_omega_seen = 1; }
         last_omega_sequence = data[3]; omega_sequence_seen = 1;
+        omega_sequence_tick = HAL_GetTick();
         ++board_rx_count; return 1;
     }
     if (id == BOARD_YAW_COMMAND_ID)
@@ -611,6 +682,23 @@ void board_link_poll(void)
 #if BOARD_ROLE != BOARD_SINGLE
     service_can(&hcan1, &can_recovery[0], &board_diag.can1);
     service_can(&hcan2, &can_recovery[1], &board_diag.can2);
+    /* A short recovery can start and finish between two input frames. */
+#if BOARD_ROLE == BOARD_UPPER
+    if (can_recovery[0].stage)
+    {
+        uint32_t mask = lock_irq();
+        disarm_manual_rotation();
+        pc_injecting = 0;
+        unlock_irq(mask);
+    }
+#else
+    if (can_recovery[0].stage || can_recovery[1].stage)
+    {
+        uint32_t mask = lock_irq();
+        chassis_enable = manual_rotation_ready = chassis_omega_seen = 0;
+        unlock_irq(mask);
+    }
+#endif
 #endif
     ++board_diag.poll_count;
     board_diag.can1_esr = hcan1.Instance->ESR;
@@ -634,7 +722,7 @@ void board_link_poll(void)
         unlock_irq(mask);
     }
     static uint8_t yaw_started, input_started, yaw_seq, input_seq;
-    static uint8_t omega_started, omega_seq;
+    static uint8_t omega_started, omega_seq, omega_nonzero, omega_zero_retry;
     static uint32_t yaw_tx_tick, input_tx_tick, omega_tx_tick;
     /* A due chassis snapshot takes the last mailbox before the 2ms yaw frame.
      * Otherwise a busy CAN1 can repeatedly admit yaw and starve chassis. */
@@ -708,7 +796,7 @@ void board_link_poll(void)
             const int16_t idle = (int16_t)CHASSIS_RC_CENTER_DEADBAND;
             const uint8_t sticks_centered =
                 (d0 <= idle && d0 >= -idle && d1 <= idle && d1 >= -idle) ? 1u : 0u;
-            if (rc_online_link != 0u && rc_estop_link == 0u &&
+            if (rc_online_link && board_rc_switches_valid() && rc_estop_link == 0u &&
                 rc_estop_last_valid != 0u && rc_estop_last != 0u)
             {
                 if (sticks_centered != 0u)
@@ -719,7 +807,7 @@ void board_link_poll(void)
         /* 记下本拍状态给下一拍判边沿。离线时 valid 归 0：重新连上的第一拍很可能
          * 还带着 failsafe 的残留值，不能当「释放」。 */
         rc_estop_last = rc_estop_link;
-        rc_estop_last_valid = rc_online_link;
+        rc_estop_last_valid = rc_online_link && board_rc_switches_valid();
         enabled = board_motion_enabled(); reset = calibrate.flag;
         /* SwD 急停：直接把使能位拉低，下板会停止底盘平移、小陀螺与跟随。
          * 这是现成通路，不需要改下板固件。
@@ -776,12 +864,24 @@ void board_link_poll(void)
 #endif
         /* SwC alone selects the chassis mode. VTM pause/btn_l and SwD
          * must never start rotation or extend the life of a radio command. */
-        switches_live = enabled && rc_online_link && board_rc_switches_valid() && !reset;
-        spin = switches_live && snapshot.sw_spin;
-        follow = switches_live && !spin && snapshot.rc8 < 0 &&
-                 !snapshot.sw_patrol && !pc_vel_active;
-        pc_injecting = pc_vel_active;
-        unlock_irq(mask);
+        switches_live = enabled && rc_online_link && board_rc_switches_valid() &&
+                        !reset && !can_recovery[0].stage;
+        if (!switches_live) disarm_manual_rotation();
+        if (snapshot.sw_patrol) inhibit_follow(FOLLOW_HOLD_PATROL);
+        if (pc_vel_active) inhibit_follow(FOLLOW_HOLD_PC);
+        spin = switches_live && spin_ready && snapshot.sw_spin;
+        follow = switches_live && !spin && !follow_hold && follow_selected && snapshot.rc8 < 0;
+        board_diag.follow_hold = follow_hold;
+        board_diag.follow_middle_ready = middle_ready;
+        if (!enabled || reset) board_diag.rotation_mode = ROTATION_DISABLED;
+        else if (spin) board_diag.rotation_mode = ROTATION_SPIN;
+        else if (pc_vel_active) board_diag.rotation_mode = ROTATION_PC;
+        else if (follow) board_diag.rotation_mode = ROTATION_FOLLOW;
+        else if (snapshot.sw_patrol) board_diag.rotation_mode = ROTATION_PATROL_HOLD;
+        else if (follow_hold & FOLLOW_HOLD_PC) board_diag.rotation_mode = ROTATION_NAV_HOLD;
+        else if (follow_hold & FOLLOW_HOLD_PATROL) board_diag.rotation_mode = ROTATION_PATROL_HOLD;
+        else if (!switches_live || snapshot.rc8 != 0) board_diag.rotation_mode = ROTATION_RESELECT;
+        else board_diag.rotation_mode = ROTATION_FREE;
         /* v4 only: bit4 selects the PC disk, bit5 selects its frame.
          * Both boards must agree on the version before decoding. */
         flags = (BOARD_PROTOCOL_VERSION << 12) | (enabled << 11) | ((reset != 0) << 10) |
@@ -789,15 +889,18 @@ void board_link_poll(void)
                 (0u << 7) | (0u << 6) |
                 ((pc_vel_gimbal != 0u) << 5) | ((pc_vel_active != 0u) << 4) |
                 (follow ? BOARD_CHASSIS_FOLLOW_FLAG : 0u) |
-                (spin << 2) |
+                (spin ? BOARD_CHASSIS_SPIN_FLAG : 0u) |
                 /* ch6(SwA) 已改作上板巡逻开关，不能再用它切换下板模式：
                  * SwA 默认位会把下板切进键鼠模式，摇杆和小陀螺全部失效。
                  * 强制 sw=0（遥控模式），下板始终响应摇杆。 */
                 (0u & 3u);
         put16(data, (int16_t)snapshot.ch0); put16(data + 2, (int16_t)snapshot.ch1);
         put16(data + 4, (int16_t)flags); data[6] = input_seq + 1u; data[7] = checksum(data);
+        /* Never start 0x322 ahead of a failed takeover snapshot. */
+        pc_injecting = 0;
         if (transmit(&hcan1, BOARD_CHASSIS_INPUT_ID, data))
         {
+            pc_injecting = pc_vel_active && !spin && !reset;
             uint32_t gap = (uint32_t)(now - input_tx_tick);
             if (input_started && gap > board_diag.chassis_tx_max_gap_ms)
                 board_diag.chassis_tx_max_gap_ms = gap;
@@ -805,16 +908,21 @@ void board_link_poll(void)
             ++board_diag.chassis_tx_queued_count;
             input_seq++; input_tx_tick = now; input_started = 1;
         }
+        unlock_irq(mask);
     }
     /* 只在 PC 速度有效期内发角速度帧：总线 1Mbps 已经接近饱和，
      * 常发会挤掉下板的 0x32F 状态帧（下板自动重传是关的，仲裁失败即丢）。
      * en 转 0 后停发，下板靠 200ms 新鲜度超时 + 使能位回落，不需要常发零帧。 */
+    uint32_t omega_mask = lock_irq();
     const uint8_t omega_en_now = pc_injecting && board_motion_enabled() && board_pc_vel_seen();
     if (omega_en_now == 0u) omega_started = 0;   /* 下次需要时立刻发 */
-    if (omega_en_now && (!omega_started || (uint32_t)(now - omega_tx_tick) >= 20u))
+    /* Flush the first nonzero -> zero edge without waiting for the 20 ms slot. */
+    const uint8_t zero_edge = omega_nonzero && pc_wz_rps == 0.0f;
+    if (omega_en_now && (!omega_started || (uint32_t)(now - omega_tx_tick) >= 20u ||
+                         (zero_edge && (!omega_zero_retry || (uint32_t)(now - omega_tx_tick) >= 2u))))
     {
         /* PC 角速度：CMD05 的 wz 走独立帧（0x320 的 8 字节已经占满）。
-         * 只在 PC 速度新鲜期内使能；超时后下板回落到小陀螺/跟随。 */
+         * 只在 PC 速度新鲜期内使能，超时不恢复跟随。 */
         uint8_t data[8] = {0};
         float w = pc_wz_rps;
         if (w > PC_OMEGA_LIMIT_RPS) w = PC_OMEGA_LIMIT_RPS;
@@ -825,11 +933,17 @@ void board_link_poll(void)
         data[4] = BOARD_PROTOCOL_VERSION; data[5] = 0x5C; data[6] = 0x3A;
         data[7] = checksum(data);
         if (transmit(&hcan1, BOARD_CHASSIS_OMEGA_ID, data))
-        { omega_seq++; omega_started = 1; }
-        /* 发送失败也推进时间戳：CAN1 满载时不要每 1ms 重试一次，
-         * 否则角速度帧自己把总线压死（实测 1Mbps 已用到 ~9 成）。 */
+        {
+            omega_seq++; omega_started = 1;
+            omega_nonzero = get16(data) != 0;
+            omega_zero_retry = 0;
+        }
+        else omega_zero_retry = zero_edge;
+        /* A full mailbox did not queue the zero. Retry only this transition
+         * ahead of the next periodic slot until a zero is queued. */
         omega_tx_tick = now;
     }
+    unlock_irq(omega_mask);
     if (!yaw_started || (uint32_t)(now - yaw_tx_tick) >= BOARD_YAW_PERIOD_MS)
     {
         uint8_t data[8] = {0};

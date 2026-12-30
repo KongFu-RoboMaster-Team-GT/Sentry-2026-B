@@ -114,12 +114,12 @@ static void test_serial_protocol(void)
     tick += PC_COMMAND_TIMEOUT_MS + 1u;
     CHECK(!pc_fire_requested());
     key.sw_friction = 1;
-    board_note_rc_switches(1u);
+    board_note_rc_switches(1u, 1u);
     test_shooter_gate_update(&shooter_control); CHECK(shooter_control.shoot_flag == 1);
     tick += BOARD_RC_TIMEOUT_MS + 1u;
     test_shooter_gate_update(&shooter_control); CHECK(shooter_control.shoot_flag == 0);
     key.sw_friction = 0;
-    board_note_rc_switches(0u);
+    board_note_rc_switches(0u, 0u);
 #endif
     serial_reset();
     /* An ISR copy remains valid after USB overwrites its original buffer. */

@@ -21,14 +21,14 @@ from unicorn.arm_const import (UC_ARM_REG_SP, UC_ARM_REG_LR, UC_ARM_REG_PC,
                                UC_ARM_REG_C1_C0_2, UC_ARM_REG_FPEXC, UC_CPU_ARM_CORTEX_M4)
 
 
-def compile_role(role, root, name):
+def compile_role(role, root, name, fixture='pc_velocity_arm.c'):
     BUILD.mkdir(parents=True, exist_ok=True)
     obj = BUILD / (name + '.o')
     exe = obj.with_suffix('.axf')
     for args in [
         ['armcc.exe', '--cpu=Cortex-M4', '--fpu=FPv4-SP', '--c99', '-O0', f'-DBOARD_ROLE={role}',
          '-Itests', '-Itests/stubs', '-IUser', '-IUser/Middleware', '-IUser/Algorithm', '-IUser/Heat',
-         '-IUser/PC', '-c', str(ROOT / 'tests/pc_velocity_arm.c'), '-o', str(obj)],
+         '-IUser/PC', '-c', str(ROOT / 'tests' / fixture), '-o', str(obj)],
         ['armlink.exe', '--entry=bridge_step', '--ro_base=0x1000', '--rw_base=0x20000000',
          '--no_scanlib', str(obj), '-o', str(exe)]
     ]:

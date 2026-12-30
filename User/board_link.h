@@ -6,11 +6,22 @@
 #include "control_task.h"
 
 #define BOARD_CHASSIS_INPUT_ID 0x320u
+#define BOARD_CHASSIS_SPIN_FLAG (1u << 2)
 #define BOARD_CHASSIS_FOLLOW_FLAG (1u << 3)
 #define BOARD_CHASSIS_OMEGA_ID 0x322u
 #define BOARD_YAW_COMMAND_ID 0x321u
 #define BOARD_YAW_FEEDBACK_ID 0x324u
 #define BOARD_STATUS_ID 0x32Fu
+
+/* Watch only. These values are never put on the wire. */
+typedef enum {
+    ROTATION_DISABLED = 0, ROTATION_FREE, ROTATION_FOLLOW, ROTATION_SPIN,
+    ROTATION_PC, ROTATION_NAV_HOLD, ROTATION_PATROL_HOLD, ROTATION_RESELECT,
+    ROTATION_PC_WAIT, ROTATION_YAW_INVALID
+} board_rotation_t;
+
+#define FOLLOW_HOLD_PC     1u
+#define FOLLOW_HOLD_PATROL 2u
 
 /* Read-only diagnostics for Keil Watch. Queued TX is not proof of bus delivery. */
 typedef enum {
@@ -58,6 +69,7 @@ typedef struct {
     uint32_t chassis_tx_fail_count, chassis_tx_last_tick_ms, chassis_tx_max_gap_ms;
     uint32_t can1_tx_expired_count, can1_tx_abort_fail_count;
     uint32_t poll_max_gap_ms, can1_mcr, can1_tsr;
+    uint8_t rotation_mode, follow_hold, follow_middle_ready;
 #endif
 } board_link_diag_t;
 
@@ -107,6 +119,9 @@ typedef struct {
      * a diag dump, while an edge count would stay at 1 and look like a
      * one-off glitch. */
     uint32_t power_clamp_hit_count;
+    /* Selected before slew, actual wheel-mix reference after slew. */
+    uint8_t omega_source, rotation_reselect;
+    float omega_applied;
 } board_lower_diag_t;
 
 extern volatile board_lower_diag_t lower_diag;
@@ -127,13 +142,13 @@ uint8_t board_link_receive(uint32_t id, const uint8_t data[8]);
 void board_note_input(void);
 #if BOARD_ROLE == BOARD_UPPER
 /* Only physical receiver frames renew SwB and SwC. */
-void board_note_rc_switches(uint8_t valid);
+void board_note_rc_switches(uint8_t valid, uint8_t swc_valid);
 uint8_t board_rc_switches_valid(void);
 #endif
 /* CMD05 / v4. Only a fresh, enabled input can be injected into 0x320. */
 uint8_t board_set_pc_velocity(float vx, float vy, float wz, uint32_t received_tick);
 void board_cancel_pc_velocity(void);
-/* LOWER: valid PC yaw rate. The chassis task gives spin priority. */
+/* LOWER: PC yaw rate in the most recent board_prepare_chassis_input snapshot. */
 uint8_t board_pc_omega_fresh(float *out);
 uint8_t board_motion_enabled(void);
 /* SwD 急停是否当前有效（遥控在线 且 ch9 在急停位）。急停优先于 CMD09 授权；

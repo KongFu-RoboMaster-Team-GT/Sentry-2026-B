@@ -193,23 +193,35 @@ static uint8_t chassis_spin_requested(void)
  * Never retain a previous command after PC takeover or loss of yaw data. */
 static void chassis_select_rotation(void)
 {
-    const uint8_t spin = chassis_spin_requested();
-    chassis_motion.chassis_target_omega = spin ? CHASSIS_SPIN_OMEGA_RPS : 0.0f;
 #if BOARD_ROLE == BOARD_LOWER
+    float request = 0.0f;
+    board_rotation_t source = ROTATION_FREE;
+    if (!board_motion_enabled())
+        source = ROTATION_DISABLED;
+    else if (chassis_spin_requested())
+        source = ROTATION_SPIN;
+    else if (key.pc_vel)
+        source = board_pc_omega_fresh(&request) ? ROTATION_PC : ROTATION_PC_WAIT;
+    else if (key.btn_l)
     {
-        float pc_wz;
-        const uint8_t requested = key.btn_l && !spin && !key.pc_vel;
         const uint8_t yaw_ok = lower_diag.feedback_age_ms[4] <= BOARD_MOTOR_TIMEOUT_MS &&
                                chassis_motion.now_ecd < 8192.0f && board_yaw_enabled();
-        const float follow = chassis_follow_control(&follow_pid, chassis_motion.theta, requested && yaw_ok);
-        chassis_follow_enabled = requested && yaw_ok;
-        if (chassis_follow_enabled)
-            chassis_motion.chassis_target_omega = follow;
-        else if (requested)
-            chassis_omega_applied = 0.0f; /* No run-on on invalid yaw. */
-        else if (!spin && key.pc_vel && board_pc_omega_fresh(&pc_wz))
-            chassis_motion.chassis_target_omega = pc_wz;
+        source = yaw_ok ? ROTATION_FOLLOW : ROTATION_YAW_INVALID;
     }
+    else if (lower_diag.rotation_reselect)
+        source = ROTATION_RESELECT;
+
+    chassis_follow_enabled = source == ROTATION_FOLLOW;
+    /* Also run the inactive path: it clears the entire PID history. */
+    const float follow = chassis_follow_control(&follow_pid, chassis_motion.theta, chassis_follow_enabled);
+    if (chassis_follow_enabled) request = follow;
+    else if (source == ROTATION_SPIN) request = CHASSIS_SPIN_OMEGA_RPS;
+    else if (source == ROTATION_YAW_INVALID || source == ROTATION_DISABLED)
+        chassis_omega_applied = 0.0f;
+    chassis_motion.chassis_target_omega = request;
+    lower_diag.omega_source = (uint8_t)source;
+#else
+    chassis_motion.chassis_target_omega = chassis_spin_requested() ? CHASSIS_SPIN_OMEGA_RPS : 0.0f;
 #endif
 }
 
@@ -223,6 +235,8 @@ static void chassis_stop(void)
 	for (i = 0; i < 4; ++i) PID_Clear_Error(&chassis[i]);
 	PID_Clear_Error(&follow_pid);
 #if BOARD_ROLE == BOARD_LOWER
+    follow_pid.Target = follow_pid.Now = 0.0f;
+    lower_diag.omega_applied = 0.0f;
 	gimbal_vx_applied = gimbal_vy_applied = chassis_omega_applied = 0.0f;
     slew_in_body_frame = 0;
 	for (i = 0; i < 4; ++i)
@@ -234,6 +248,20 @@ static void chassis_stop(void)
 #endif
 	CAN_cmd_chassis(0, 0, 0, 0);
 }
+
+#if BOARD_ROLE == BOARD_LOWER
+/* Trust the failed input snapshot even if the next CAN IRQ has arrived.
+ * Ordinary idle release in the follow dead zone keeps its selected mode. */
+static void chassis_disable(void)
+{
+    chassis_follow_enabled = 0;
+    lower_diag.omega_source = ROTATION_DISABLED;
+    chassis_motion.gimbal_target_vx = chassis_motion.gimbal_target_vy = 0.0f;
+    chassis_stop();
+    chassis_idle_latched = lower_diag.idle_latched = 1;
+    chassis_brake_timing = 0;
+}
+#endif
 
 void CHASSIS_TASK(void const * argument)
 {
@@ -285,10 +313,7 @@ void CHASSIS_TASK(void const * argument)
              * still executes every 1ms using LOWER's local CAN2 feedback. */
             if (!board_prepare_chassis_input())
             {
-                chassis_follow_enabled = 0;
-                chassis_stop();
-                chassis_idle_latched = lower_diag.idle_latched = 1;
-                chassis_brake_timing = 0;
+                chassis_disable();
                 osDelayUntil(&xLastWakeTime, xFrequency);
                 continue;
             }
@@ -432,7 +457,8 @@ static void gimbal_coordinate_resolution(float theta, chassis_motion_value_t *ch
     vy = gimbal_vy_applied;
     chassis_omega_applied = control_slew(chassis_motion->chassis_target_omega, chassis_omega_applied,
                                         CHASSIS_ANGULAR_ACCEL_RPS2 * 0.001f);
-    chassis_motion->chassis_target_omega = chassis_omega_applied;
+    /* Keep the unslewed request visible independently of deceleration. */
+    lower_diag.omega_applied = chassis_omega_applied;
 #endif
     /* PC 速度坐标系由 CMD08 运行时选择（0x320 bit5）：
      *   bit4=1, bit5=0 → 车体系直通，云台怎么转都不带偏平移；
@@ -461,7 +487,11 @@ static void chassis_wheel_inverse_resolution(chassis_motion_value_t *chassis_mot
      * 左移为 ++--，顺时针自转为 ++++。不要再对右轮单独反号。 */
     const float x = 0.707f * chassis_motion->chassis_target_vx;
     const float y = 0.707f * chassis_motion->chassis_target_vy;
+#if BOARD_ROLE == BOARD_LOWER
+    const float spin = -chassis_omega_applied * WHEEL_TO_CORE_DISTANCE;
+#else
     const float spin = -chassis_motion->chassis_target_omega * WHEEL_TO_CORE_DISTANCE;
+#endif
     const float scale = GEAR_RATIO / WHEEL_RADIUS;
     chassis_motion->wheel_target_omega[0] = scale * ( x - y + spin);
     chassis_motion->wheel_target_omega[1] = scale * (-x - y + spin);

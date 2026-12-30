@@ -271,8 +271,16 @@ void osDelayUntil(uint32_t *wake, uint32_t period)
 #else
         CHECK(chassis[0].K_P == 0.45f && chassis[0].K_I == 0.1f && chassis[0].K_D == 0.0f);
 #endif
+#if BOARD_ROLE == BOARD_LOWER
+        if (local_steps >= 102 && local_steps <= 110)
+        {
+            CHECK(chassis_motion.gimbal_target_vx == 0 && chassis_motion.gimbal_target_vy == 0);
+            CHECK(chassis_motion.chassis_target_omega == 0 && chassis_omega_applied == 0);
+        }
+        else
+#endif
         CHECK(control_abs(chassis_motion.gimbal_target_vx -
-                          (310.0f / 763.0f * (783.0f / 660.0f))) < 0.00001f);
+                               (310.0f / 763.0f * (783.0f / 660.0f))) < 0.00001f);
         if (local_steps >= 102 && local_steps <= 110)
         {
             CHECK(get16(sent_chassis) == 0);
@@ -415,9 +423,10 @@ void osDelayUntil(uint32_t *wake, uint32_t period)
         {
             CHECK(lower_diag.input_reason == 0 && lower_diag.stale_wheel_mask == 0);
             CHECK(lower_diag.input_loss_count == local_input_loss_start + 2);
-            CHECK(control_abs(chassis_motion.chassis_target_omega - previous_spin_omega) <=
+            CHECK(control_abs(chassis_omega_applied - previous_spin_omega) <=
                   CHASSIS_ANGULAR_ACCEL_RPS2 * 0.001f + 0.00001f);
-            previous_spin_omega = chassis_motion.chassis_target_omega;
+            previous_spin_omega = chassis_omega_applied;
+            CHECK(lower_diag.omega_applied == chassis_omega_applied);
         }
         if (spin_steps <= 900)
         {
@@ -519,6 +528,8 @@ void osDelayUntil(uint32_t *wake, uint32_t period)
         {
         case 1:
             CHECK(!chassis_follow_enabled && chassis_omega_applied == 0);
+            /* One enabled, free 0x320 after disable before selecting follow. */
+            input_frame_xy((uint8_t)++power_seq, 0x0800u, 0, 1024, 1024);
             ecd = 0x0883; /* Measured left turn. No stick input. */
             break;
         case 2:
@@ -736,13 +747,13 @@ void osDelayUntil(uint32_t *wake, uint32_t period)
 #if BOARD_ROLE == BOARD_UPPER
     if (test_jam_loop)
     {
-        board_note_rc_switches(1u);
+        board_note_rc_switches(1u, 1u);
         test_jam_hook();
         return;
     }
     if (test_shooter_loop)
     {
-        board_note_rc_switches(1u);
+        board_note_rc_switches(1u, 1u);
         ++shooter_steps;
         CHECK(last_bus == &hcan1 && last_id == 0x200);
         CHECK(get16(last_data + 6) == 0);
@@ -2017,6 +2028,13 @@ void test_main(void)
         for (mode = 0; mode < 3; ++mode)
         {
             tick += BOARD_CHASSIS_INPUT_PERIOD_MS;
+            if (mode == 0)
+            {
+                receiver_frame(240, fire ? 1811 : 240, 1024, format ? RC_FRAME_LENGTH_DBUS : 25, 0);
+                board_link_poll();
+                CHECK(!(get16(sent_input + 4) & 0x0Cu));
+                tick += BOARD_CHASSIS_INPUT_PERIOD_MS;
+            }
             receiver_frame(240, fire ? 1811 : 240, raw[mode], format ? RC_FRAME_LENGTH_DBUS : 25, 0);
             CHECK(key.sw_friction == fire && key.sw_spin == (mode == 2));
             CHECK(key.rc8 == (int16_t)(mode - 1) && key.pause == key.sw_spin);
@@ -2026,6 +2044,13 @@ void test_main(void)
             CHECK(shooter_control.shoot_flag == fire);
         }
         /* Tolerate endpoint jitter, ignore VTM pause and btn_l. */
+        tick += BOARD_CHASSIS_INPUT_PERIOD_MS;
+        receiver_frame(240, 1788, 266, 25, 0);
+        board_link_poll();
+        CHECK((get16(sent_input + 4) & 0x080Cu) == 0x0800u); /* Down -> up alone. */
+        tick += BOARD_CHASSIS_INPUT_PERIOD_MS;
+        receiver_frame(240, 1788, 1024, 25, 0);
+        board_link_poll();
         tick += BOARD_CHASSIS_INPUT_PERIOD_MS;
         receiver_frame(240, 1788, 266, 25, 0);
         key.pause = key.btn_l = 1;
@@ -2047,6 +2072,13 @@ void test_main(void)
         CHECK((get16(sent_input + 4) & 0x001Cu) == 0x0010u);
         tick += PC_COMMAND_TIMEOUT_MS + 1u;
         board_set_autonomy(1);
+        receiver_frame(240, 1811, 1811, 25, 0);
+        board_link_poll();
+        CHECK((get16(sent_input + 4) & 0x080Cu) == 0x0800u); /* Held down after loss. */
+        tick += BOARD_CHASSIS_INPUT_PERIOD_MS;
+        receiver_frame(240, 1811, 1024, 25, 0);
+        board_link_poll();
+        tick += BOARD_CHASSIS_INPUT_PERIOD_MS;
         receiver_frame(240, 1811, 1811, 25, 0);
         board_link_poll();
         CHECK((get16(sent_input + 4) & 0x080Cu) == 0x0804u);
@@ -2098,7 +2130,9 @@ void test_main(void)
     CHECK(board_prepare_chassis_input());
     CHECK(lower_diag.input_reason == 0 && lower_diag.input_age_ms == 0);
     CHECK(lower_diag.ch0 == 1354 && lower_diag.ch1 == 1024 && lower_diag.mode == 1);
-    CHECK(key.ch0 == 1354 && key.ch1 == 1024 && key.sw == 1 && key.pause == 1 && key.btn_l == 1);
+    CHECK(key.ch0 == 1354 && key.ch1 == 1024 && key.sw == 1);
+    CHECK(chassis_input.pause && chassis_input.btn_l); /* Raw decode. */
+    CHECK(!key.pause && !key.btn_l && lower_diag.rotation_reselect); /* Boot + calibration. */
     /* bit6~9（原键鼠位）在输入帧里置 1（0x0FCD），但键鼠模式已删除：
      * 保留位被忽略。bit4/5 已改作 PC 速度标记与坐标系，这里保持 0，
      * 表示这批通道值来自真实遥控摇杆（云台系）。 */

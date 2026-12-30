@@ -185,7 +185,12 @@ static void rc_publish_frame(volatile const uint8_t *frame)
     key.pause = key.sw_spin;
     key.btn_l = key.sw_estop; /* Legacy mirror, never send as follow. */
 #if BOARD_ROLE == BOARD_UPPER
-    board_note_rc_switches(1u);
+    /* rc_switch_position maps invalid endpoints to 0. They must not
+     * qualify as the middle of a manual rotation selection. */
+    {
+        uint16_t swc = (frame[12] | frame[13] << 8) & 0x07FFu;
+        board_note_rc_switches(1u, swc != 0u && swc != 0x07FFu);
+    }
     board_note_input();
 #endif
 }
@@ -199,7 +204,7 @@ static void rc_publish_frame(volatile const uint8_t *frame)
 static void rc_apply_failsafe(void)
 {
 #if BOARD_ROLE == BOARD_UPPER
-    board_note_rc_switches(0u);
+    board_note_rc_switches(0u, 0u);
 #endif
     /* Even in autonomous mode a lost receiver cannot hold a manual request. */
     key.pause = key.sw_spin = key.sw_friction = key.sw_ch8 = 0u;
