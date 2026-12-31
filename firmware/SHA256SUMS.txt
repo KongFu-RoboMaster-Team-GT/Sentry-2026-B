@@ -1,0 +1,4 @@
+87c681b23650addef905b8235fbb19c77bd97b7cb165e1ee08a9ad508e7f2ce0  firmware/LOWER.hex
+bc3a328299d8e22ecd9f3537eb7e5e612ee13e10ad09abab50b8a576913b1c6f  firmware/UPPER.hex
+bbc385aac7383b93f72ce0c71c89151cfd020210a97ddb0283fde6bf5656aaaa  firmware/bench/LOWER.hex
+c50599991756149a822b9cfd500eba46cc2a6d7015347bfcacf64c7f1caaa2e8  firmware/bench/UPPER.hex
