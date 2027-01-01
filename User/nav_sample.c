@@ -965,25 +965,41 @@ static void nav_bad_clock(void)
 static void nav_response(const uint8_t *d, uint32_t now)
 {
     uint32_t total = now - receiver.sync_ms;
-    uint32_t rtt;
+    uint32_t turn = d[5];
+    uint32_t rtt, offset;
+    uint8_t half;
     int32_t change;
-    uint32_t offset;
     if (!receiver.waiting || d[4] != challenge[4])
     { ++nav_diag.old_seq; return; }
     if (!nav_check(NAV_RESPONSE_ID, d, challenge, 0)) return;
     receiver.waiting = 0;
-    if (total < d[5] || d[5] > NAV_RTT_MS) { nav_bad_clock(); return; }
-    rtt = total - d[5];
+    if (turn > NAV_RTT_MS) { nav_bad_clock(); return; }
+    offset = receiver.sync_ms - n32(d);
+    if (total < turn)
+    {
+        /* Independent 1 ms ticks can count one more edge on UPPER than
+         * LOWER. For a -1 tick sample retain the signed midpoint (-0.5 ms)
+         * as -1 + 0.5, even at wrap. Only the diagnostic RTT saturates. */
+        if (turn - total != 1u) { nav_bad_clock(); return; }
+        rtt = 0u;
+        offset -= 1u;
+        half = 1u;
+    }
+    else
+    {
+        rtt = total - turn;
+        offset += rtt / 2u;
+        half = (uint8_t)(rtt & 1u);
+    }
     nav_diag.last_rtt = rtt;
     if (rtt > nav_diag.max_rtt) nav_diag.max_rtt = rtt;
     if (rtt > NAV_RTT_MS) { nav_bad_clock(); return; }
-    offset = receiver.sync_ms - n32(d) + rtt / 2u;
     change = (int32_t)(offset - receiver.offset_ms);
     if (receiver.good && (change < -1 || change > 1 ||
-        control_abs((float)change + 0.5f * (float)((int32_t)(rtt & 1u) - receiver.offset_half)) > 1.0f))
+        control_abs((float)change + 0.5f * (float)((int32_t)half - receiver.offset_half)) > 1.0f))
     { nav_bad_clock(); return; }
     receiver.offset_ms = nav_diag.offset_ms = offset;
-    receiver.offset_half = nav_diag.offset_half = (uint8_t)(rtt & 1u);
+    receiver.offset_half = nav_diag.offset_half = half;
     if (receiver.good < 3) ++receiver.good;
     ++nav_diag.sync_good;
     receiver.last_good_ms = now;
