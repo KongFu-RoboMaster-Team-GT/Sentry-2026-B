@@ -46,10 +46,36 @@
  * Symmetric endpoints are provisional; raw receiver decoding is unchanged. */
 #define CHASSIS_RC_CENTER_DEADBAND 20.0f
 #define CHASSIS_RC_FULL_SCALE 783.0f
+
+/* 底盘速度限制（2027-01-01 实测配置：默认 = 2 m/s 限速版）。
+ *       默认 CHASSIS_SPEED_UNLIMITED=1 且 CHASSIS_SPEED_LIMIT_MPS=2.0f：
+ *       手动遥控满杆单轴目标 2.0 m/s；下板 60 W 功率缩放同时旁路
+ *       （Task/chassis_task.c），否则 60 W 默认功率上限会把 2 m/s 压到约 1.7 m/s。
+ *       =0 恢复原限速基线：手动满杆目标 783/660≈1.186 m/s，60 W 功率缩放生效。
+ *       CHASSIS_SPEED_LIMIT_MPS 可改 2.0 / 2.5 / 3.0 / 5.0（5.0 高于带载可达速度，
+ *       为解除限速实验值；M3508 空载 482 rpm 输出轴对应轮面 3.79 m/s，车体平移
+ *       运动学极限约 5.36 m/s，满杆时速度环饱和，实际极速只由电机与地面决定）。
+ * 保留：PID ±10 A 电流限幅、1.5/3.0 m/s² 加减速缓变、8 rad/s² 角加速度、
+ *       急停/断流/反馈超时保护、PC CMD05 协议 3.0 m/s 量程、自主 v5 的 1 m/s 闸门。 */
+#ifndef CHASSIS_SPEED_UNLIMITED
+#define CHASSIS_SPEED_UNLIMITED 1
+#endif
+/* 手动满杆单轴目标速度，m/s（可写小数，如 2.5f）。仅在 CHASSIS_SPEED_UNLIMITED=1 时生效：
+ * 2.0 = 默认 2 m/s 限速版；2.5 / 3.0 = 对应 m/s 限速；5.0 = 解除限速实验值。
+ * 改这里后重编 LOWER 即可出对应版本。 */
+#ifndef CHASSIS_SPEED_LIMIT_MPS
+#define CHASSIS_SPEED_LIMIT_MPS 2.0f
+#endif
+#if CHASSIS_SPEED_UNLIMITED
+#define CHASSIS_RC_MAX_SPEED_MPS ((float)CHASSIS_SPEED_LIMIT_MPS)
+#else
 #define CHASSIS_RC_MAX_SPEED_MPS (783.0f / 660.0f)
+#endif
 #define CHASSIS_STOP_MOTOR_RPS 1.0f
-/* Bound zero-reference braking; stay released until a new motion request. */
-#define CHASSIS_BRAKE_TIMEOUT_MS 300u
+/* 摇杆回中、平移目标归零后，四路速度环以零目标闭环制动，持续到四轮轴转速
+ * 都低于 CHASSIS_STOP_MOTOR_RPS（1 rad/s）或最长 1000 ms 安全上限；到上限
+ * 仍未停稳则记 brake_timeout_count 并零电流退出（不提供静态驻车）。 */
+#define CHASSIS_BRAKE_TIMEOUT_MS 1000u
 /* 速度环输出（rad/s）→ 电调电流指令：16384 对应 20A，故 16384/20 = 819.2。 */
 #define CHASSIS_MOTOR_CMD_PER_RPS 819.2f
 /* M3508 绕组相电阻近似值，用于下板功率估计的铜损项 R·I²。

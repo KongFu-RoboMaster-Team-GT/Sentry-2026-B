@@ -12,6 +12,8 @@ import sys
 from pc_rotation import codec, f32, QERR
 
 ROOT = Path(__file__).resolve().parents[1]
+# User/control_config.h：CHASSIS_SPEED_UNLIMITED=1 时的 CHASSIS_RC_MAX_SPEED_MPS。
+CHASSIS_RC_MAX_SPEED = 5.0
 BUILD = ROOT / 'MDK-ARM/build/pc_velocity_tests'
 ARM = Path(r'C:\Keil_v5\ARM\ARMCC\bin')
 sys.path.insert(0, str(ROOT / 'MDK-ARM/build/test_deps'))
@@ -151,7 +153,7 @@ def manual(u, l, old=None):
         d = ch - 1024
         if abs(d) <= 20:
             return 0.0
-        return math.copysign(f32(f32((min(783, abs(d)) - 20)/763)*f32(783/660)), d)
+        return math.copysign(f32(f32((min(783, abs(d)) - 20)/763)*f32(CHASSIS_RC_MAX_SPEED)), d)
     pairs = [(n, 2047-n) for n in range(2048)]
     pairs += [(a, b) for a in (0, 241, 1003, 1004, 1024, 1044, 1045, 1807, 2047)
               for b in (0, 241, 1003, 1004, 1024, 1044, 1045, 1807, 2047)]
@@ -266,7 +268,8 @@ def wheels(l):
         out = l.lower(i, frame if i % 10 == 0 else b'')
     assert xy(out, 20) == (3, 0)
     stall = l.lower(2199, stall=True)
-    assert struct.unpack_from('<5f', stall, 44) == (8192, 80, .75, 6144, -6144)
+    # 解除限速配置：功率缩放被旁路（scale=1.0），80 W 堵转估计不再把输出压到 6144。
+    assert struct.unpack_from('<5f', stall, 44) == (8192, 80, 1.0, 8192, -8192)
     wheels = struct.unpack_from('<4f', out, 28)
     assert all(abs(abs(w) - .707*3*19.20320856/.075) < .002 for w in wheels)
     assert all(w*s > 0 for w, s in zip(wheels, (1,-1,1,-1)))
@@ -274,7 +277,7 @@ def wheels(l):
         frame = checked(struct.pack('>HHHB', 1024, 1024, 0x5810, (i//10) & 255))
         out = l.lower(i, frame if i % 10 == 0 else b'')
     assert xy(out, 20) == (0, 0)
-    print('Ramp, wheel mix, zero passed. Stall: PI 8192, 80 W estimate, limit 60 W -> 6144')
+    print('Ramp, wheel mix, zero passed. Stall: PI 8192, 80 W estimate, bypassed power scale -> 8192')
 
 
 def transitions(l, version):

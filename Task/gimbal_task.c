@@ -97,6 +97,21 @@ static void yaw_constraint(gimbal_t *gimbal);
 #define PATROL_YAW_RATE_RAD_S (-2.5f)
 #define PATROL_YAW_ACCEL_RAD_S2 10.0f
 
+/* CMD01 视觉增量按 20 Hz 到达（单帧 yaw ≤4°、pitch ≤2°）。若整帧直接累加进
+ * 目标角，1 kHz 的 SMC_ErrorUpdate 会把 4° 当成 1 ms 内的目标角速度
+ * （4000°/s），每帧打出一记单周期满幅电流脉冲，云台表现为抖动；遥控 yaw
+ * 满杆的目标角速率只有 120°/s，所以遥控不抖。这里把 CMD01 增量也按 120°/s
+ * 逐毫秒写入目标角：4° 用 33 ms 写完，小于 50 ms 帧周期，不积压。 */
+#define PC_AIM_TARGET_RATE_DPS 120.0f
+#define PC_AIM_TARGET_STEP_DEG (PC_AIM_TARGET_RATE_DPS * SAMPLE_PERIOD)
+/* 2027-01-01 晚：上面只限制了单周期目标阶跃，仍把一包增量按 120°/s 在若干毫秒
+ * 内写完再停（如 30°/s 匀速 = 1.5°/包 → 12.5 ms 写满 + 37.5 ms 停顿），目标角
+ * 速度呈 20 Hz 脉冲，云台 yaw 转动时仍抖动。下面按实测包间隔（默认 50 ms）把
+ * 待写增量均摊到每一毫秒，保持连续目标角速度，同时保留 120°/s 上限。 */
+#define PC_AIM_PERIOD_DEFAULT_MS 50.0f
+#define PC_AIM_PERIOD_MIN_MS 5u
+#define PC_AIM_PERIOD_MAX_MS 200u
+
 #define PITCH_RATE_LPF_ALPHA 0.10f
 #define PITCH_HOLD_ERR_DEG 0.20f
 #define PITCH_HOLD_RATE_DPS 2.5f
@@ -115,6 +130,31 @@ static float clamp_f32(float x, float min_v, float max_v)
         return min_v;
     }
     return x;
+}
+
+/* 计算本毫秒应写入 target_yaw 的增量（度）。pending 为剩余未写增量；period_ms 为
+ * 估计的 CMD01 包间隔；age_ms 为距上一个包的毫秒数。把 pending 均摊到预计的下一包
+ * 到达之前（remain = period - age，至少 1 ms），并仍受 max_step（120°/s*1ms）约束。
+ * 稳态下每毫秒写入量恒定（如 1.5°/50 ms → 0.03°/ms = 30°/s 连续），不再突发。 */
+static float pc_yaw_aim_step(float *pending, float period_ms, float age_ms, float max_step)
+{
+    float remain, step;
+    if (*pending == 0.0f)
+    {
+        return 0.0f;
+    }
+    remain = period_ms - age_ms;
+    if (remain < 1.0f)
+    {
+        remain = 1.0f;
+    }
+    step = clamp_f32(*pending / remain, -max_step, max_step);
+    if (control_abs(step) > control_abs(*pending))
+    {
+        step = *pending;
+    }
+    *pending -= step;
+    return step;
 }
 
 void GIMBAL_TASK(void const *pvParameters)
@@ -164,6 +204,12 @@ void GIMBAL_TASK(void const *pvParameters)
      * reference separately; a consumed increment must never be replayed. */
     float pc_pitch_ref = 0.0f;
     uint8_t pc_pitch_active = 0;
+    /* CMD01 增量缓冲：pending 为尚未写入目标角的 yaw 增量，applied 为 pitch 已写入值。
+     * yaw 按实测包间隔（period_ms）均摊写入；last_ms==0 表示尚未/已清空重新计时。 */
+    float pc_yaw_pending = 0.0f;
+    float pc_yaw_period_ms = PC_AIM_PERIOD_DEFAULT_MS;
+    uint32_t pc_yaw_last_ms = 0u;
+    float pc_pitch_applied = 0.0f;
 
     uint8_t last_sw = key.sw;
 #if BOARD_ROLE == BOARD_UPPER
@@ -194,6 +240,8 @@ void GIMBAL_TASK(void const *pvParameters)
             {
                 patrol_rate_rad_s = 0.0f;
                 pc_pitch_active = 0;
+                pc_yaw_pending = 0.0f;
+                pc_yaw_last_ms = 0u;
                 pc_clear_command();
                 CAN_cmd_pitch(0); CAN_cmd_yaw(0);
                 if (calibrate.flag == 1) CAN_cmd_shoot(0, 0, 0);
@@ -243,6 +291,8 @@ void GIMBAL_TASK(void const *pvParameters)
             if (key.sw != last_sw)
             {
                 pc_pitch_active = 0;
+                pc_yaw_pending = 0.0f;
+                pc_yaw_last_ms = 0u;
                 last_sw = key.sw;
 #if BOARD_ROLE == BOARD_UPPER
                 if (valid_yaw) lock_yaw_target(gimbal.measured_yaw);
@@ -274,6 +324,8 @@ void GIMBAL_TASK(void const *pvParameters)
                 if (pc_aim_suppressed())
                 {
                     pc_pitch_active = 0;
+                    pc_yaw_pending = 0.0f;
+                    pc_yaw_last_ms = 0u;
                     pc_clear_command();
                 }
                 else
@@ -284,16 +336,39 @@ void GIMBAL_TASK(void const *pvParameters)
                     if (!allow_pitch || !fresh) pc_pitch_active = 0;
                     if (pending)
                     {
-                        gimbal.target_yaw += pc_aim_yaw;
+                        uint32_t now_ms = HAL_GetTick();
+                        if (pc_yaw_last_ms != 0u)
+                        {
+                            uint32_t gap_ms = now_ms - pc_yaw_last_ms;
+                            if (gap_ms >= PC_AIM_PERIOD_MIN_MS && gap_ms <= PC_AIM_PERIOD_MAX_MS)
+                            {
+                                pc_yaw_period_ms += 0.25f * ((float)gap_ms - pc_yaw_period_ms);
+                            }
+                        }
+                        pc_yaw_last_ms = now_ms;
+                        pc_yaw_pending += pc_aim_yaw;
                         if (allow_pitch && pc_aim_pitch != 0.0f)
                         {
-                            if (!pc_pitch_active) pc_pitch_ref = gimbal.target_pitch;
+                            if (!pc_pitch_active)
+                            {
+                                pc_pitch_ref = gimbal.target_pitch;
+                                pc_pitch_applied = gimbal.target_pitch;
+                            }
                             pc_pitch_ref = clamp_f32(pc_pitch_ref + pc_aim_pitch,
                                 -RC_PITCH_ABS_MAX_DEG, RC_PITCH_ABS_MAX_DEG);
                             pc_pitch_active = 1;
                         }
                     }
-                    if (pc_pitch_active) gimbal.target_pitch = pc_pitch_ref;
+                    /* 把 CMD01 yaw 增量按估计包间隔均摊到每一毫秒写入（≤120°/s）。 */
+                    gimbal.target_yaw += pc_yaw_aim_step(&pc_yaw_pending, pc_yaw_period_ms,
+                        (float)(uint32_t)(HAL_GetTick() - pc_yaw_last_ms),
+                        PC_AIM_TARGET_STEP_DEG);
+                    if (pc_pitch_active)
+                    {
+                        pc_pitch_applied = control_slew(pc_pitch_ref, pc_pitch_applied,
+                                                        PC_AIM_TARGET_STEP_DEG);
+                        gimbal.target_pitch = pc_pitch_applied;
+                    }
                 }
 			}
 
@@ -476,8 +551,9 @@ static void yaw_constraint(gimbal_t *gimbal)
 {
 #if BOARD_ROLE == BOARD_UPPER
     if (!control_finite(gimbal->target_yaw)) lock_yaw_target(gimbal->measured_yaw);
-    gimbal->target_yaw = gimbal->measured_yaw +
-                        control_wrap_deg(gimbal->target_yaw - gimbal->measured_yaw);
+    /* 连续角目标不再按 measured 重新 wrap 到 ±180°：measured_yaw 是连续解算，
+     * target_yaw 也由连续增量累加，两者同表示。旧实现误差越过 180° 时目标会
+     * 瞬间跳到等效反向角，连续扫描/视觉增量会被迫反转并抖动。 */
 #else
     gimbal->target_yaw = (gimbal->target_yaw > 180.0f) ? 180.0f : 
                          (gimbal->target_yaw < -180.0f) ? -180.0f : 

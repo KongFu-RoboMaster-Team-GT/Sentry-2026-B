@@ -186,7 +186,6 @@
             <RvdsVP>2</RvdsVP>
             <RvdsMve>0</RvdsMve>
             <RvdsCdeCp>0</RvdsCdeCp>
-            <nBranchProt>0</nBranchProt>
             <hadIRAM2>1</hadIRAM2>
             <hadIROM2>0</hadIROM2>
             <StupSel>8</StupSel>
@@ -1592,6 +1591,11 @@
               <FileType>1</FileType>
               <FilePath>..\User\nav_sample.c</FilePath>
             </File>
+            <File>
+              <FileName>nav_body_gyro.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\User\nav_body_gyro.c</FilePath>
+            </File>
           </Files>
         </Group>
       </Groups>
@@ -1776,7 +1780,6 @@
             <RvdsVP>2</RvdsVP>
             <RvdsMve>0</RvdsMve>
             <RvdsCdeCp>0</RvdsCdeCp>
-            <nBranchProt>0</nBranchProt>
             <hadIRAM2>1</hadIRAM2>
             <hadIROM2>0</hadIROM2>
             <StupSel>8</StupSel>
@@ -3178,14 +3181,14 @@
               <FilePath>..\User\board_link.c</FilePath>
             </File>
             <File>
-              <FileName>nav_body_gyro.c</FileName>
-              <FileType>1</FileType>
-              <FilePath>..\User\nav_body_gyro.c</FilePath>
-            </File>
-            <File>
               <FileName>nav_sample.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\User\nav_sample.c</FilePath>
+            </File>
+            <File>
+              <FileName>nav_body_gyro.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\User\nav_body_gyro.c</FilePath>
             </File>
           </Files>
         </Group>

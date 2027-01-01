@@ -19,7 +19,16 @@ BUILD.mkdir(parents=True, exist_ok=True)
 ARM = Path(r'C:\Keil_v5\ARM\ARMCC\bin')
 ROLES = [('SINGLE', 0, []), ('UPPER', 1, []),
          ('UPPER_GUARD', 1, ['-DYAW_MOTION_GUARD_ENABLE=1']),
-         ('LOWER', 2, [])]
+         # 解除限速实验版（5 m/s）：默认已切到 2 m/s，这里显式指定 5.0。
+         ('LOWER', 2, ['-DCHASSIS_SPEED_UNLIMITED=1', '-DCHASSIS_SPEED_LIMIT_MPS=5.0f']),
+         # 限速 2 / 2.5 / 3 m/s 实测版：验证对应满杆标定与功率缩放旁路。
+         ('LOWER_2MPS', 2, ['-DCHASSIS_SPEED_UNLIMITED=1', '-DCHASSIS_SPEED_LIMIT_MPS=2']),
+         ('LOWER_2P5MPS', 2, ['-DCHASSIS_SPEED_UNLIMITED=1', '-DCHASSIS_SPEED_LIMIT_MPS=2.5f']),
+         ('LOWER_3MPS', 2, ['-DCHASSIS_SPEED_UNLIMITED=1', '-DCHASSIS_SPEED_LIMIT_MPS=3']),
+         # 恢复原限速配置的回归：验证 60 W 功率缩放与 1.186 m/s 旧标定仍可工作。
+         ('LOWER_LIMITED', 2, ['-DCHASSIS_SPEED_UNLIMITED=0']),
+         # 默认编译配置（不传任何宏）：必须出 2 m/s 限速实测版 + 摇杆回中自动减速到停。
+         ('LOWER_DEFAULT', 2, [])]
 # Optional role filter: python tests/run_protocol.py LOWER
 if sys.argv[1:]:
     ROLES = [r for r in ROLES if r[0] in sys.argv[1:]]
@@ -61,7 +70,8 @@ for role, number, extra in ROLES:
     uc.hook_add(UC_HOOK_MEM_INVALID, invalid)
     uc.reg_write(UC_ARM_REG_SP, 0x2001FFF0)
     try:
-        uc.emu_start(symbols['test_main'] | 1, 0, count=60_000_000 if role == 'LOWER' else 10_000_000)
+        uc.emu_start(symbols['test_main'] | 1, 0,
+                     count=60_000_000 if role.startswith('LOWER') else 10_000_000)
     except Exception:
         print(f'PC={uc.reg_read(UC_ARM_REG_PC):#x}, SP={uc.reg_read(UC_ARM_REG_SP):#x}', flush=True)
         raise
