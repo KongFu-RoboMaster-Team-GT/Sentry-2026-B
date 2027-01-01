@@ -46,7 +46,7 @@ static void test_usb_yield(BaseType_t woken)
 static void test_usb_transport(void)
 {
     uint8_t query[] = {0xAA,0x55,2,0,2};
-    uint8_t aim_data[] = {0xAA,0x55,1,9,0,0,0,0,0,0,0,0,0,10};
+    uint8_t aim_data[] = {0xAA,0x55,1,0x11, 0,0,0,0, 0,0,0,0, 0, 0,0,0,0, 0,0,0,0, 0x12};
     uint8_t *p; uint16_t n; uint32_t received = 5;
     tick = 1;
     hUsbDeviceFS.pClassData = NULL; hUsbDeviceFS.dev_state = 0;

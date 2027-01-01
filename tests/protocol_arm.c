@@ -1073,7 +1073,7 @@ void osDelayUntil(uint32_t *wake, uint32_t period)
         else if (gimbal_steps >= 73 && gimbal_steps <= 77)
         {
             /* ch2 仍在手动位，ch3 回中时只接受 yaw；ch3 偏离或急停则整帧丢弃。 */
-            static const uint8_t aim_frame[] = {0xAA,0x55,1,9,0,0,0x48,0x41,0,0,0x70,0xC0,1,0xC4};
+            static const uint8_t aim_frame[] = {0xAA,0x55,1,0x11, 0,0,0x48,0x41, 0,0,0x70,0xC0, 1, 0,0,0,0, 0,0,0,0, 0xCC};
             static float base_yaw, base_pitch;
             CHECK(control_finite(gimbal.pitch_output) && gimbal.pitch_output != 0);
             if (gimbal_steps == 73)
@@ -1131,11 +1131,11 @@ void osDelayUntil(uint32_t *wake, uint32_t period)
          * Inject after the iteration: step 78 consumed at age 0 ms, before osDelayUntil. */
         if (gimbal_steps >= 77)
         {
-            static uint8_t delta[] = {0xAA,0x55,1,9, 0,0,0,0, 0,0,0x80,0xBF, 0,0};
+            static uint8_t delta[] = {0xAA,0x55,1,0x11, 0,0,0,0, 0,0,0x80,0xBF, 0, 0,0,0,0, 0,0,0,0, 0};
             if (gimbal_steps == 77 || gimbal_steps == 127 || gimbal_steps == 329 ||
                 gimbal_steps == 331 || gimbal_steps == 333)
             {
-                delta[13] = frame_sum(delta, 13); /* yaw 0, pitch -1 degree, fire off */
+                delta[21] = frame_sum(delta, 21); /* yaw 0, pitch -1 degree, fire off */
                 usbreceive(delta, sizeof(delta));
             }
             if (gimbal_steps >= 78 && gimbal_steps <= 328)
@@ -1185,14 +1185,14 @@ void osDelayUntil(uint32_t *wake, uint32_t period)
             {
                 CHECK(gimbal.target_pitch == 0);
                 delta[11] = 0x3F; /* +1 degree */
-                delta[13] = frame_sum(delta, 13);
+                delta[21] = frame_sum(delta, 21);
                 usbreceive(delta, sizeof(delta));
             }
             if (gimbal_steps == 337)
             {
                 CHECK(control_abs(gimbal.target_pitch - PC_AIM_TARGET_STEP_DEG) < 0.001f);
                 delta[10] = delta[11] = 0; /* zero delta is not an absolute reset */
-                delta[13] = frame_sum(delta, 13);
+                delta[21] = frame_sum(delta, 21);
                 usbreceive(delta, sizeof(delta));
             }
             if (gimbal_steps == 338)
@@ -1212,7 +1212,7 @@ void osDelayUntil(uint32_t *wake, uint32_t period)
                 CHECK(gimbal.target_pitch == 0); /* no stale target on recovery */
                 key.ch2 = 1043; /* +19: RC must not add a bias to the PC reference. */
                 delta[10] = 0x80; delta[11] = 0x3F;
-                delta[13] = frame_sum(delta, 13);
+                delta[21] = frame_sum(delta, 21);
                 usbreceive(delta, sizeof(delta));
             }
             if (gimbal_steps == 341)
@@ -1527,6 +1527,34 @@ void test_main(void)
         CHECK(control_abs(pc_yaw_aim_step(&pending, 50.0f, 49.0f, PC_AIM_TARGET_STEP_DEG) + 0.03f) < 0.00001f);
         pending = 0.0f;
         CHECK(pc_yaw_aim_step(&pending, 50.0f, 10.0f, PC_AIM_TARGET_STEP_DEG) == 0.0f);
+    }
+    /* 协议 v3 CMD01 omega 前馈：30°/s、1.5° 增量 → 每毫秒 0.03° 连续写入；
+     * 过大 omega 仍被 120°/s 单步限幅；omega=0 或与增量反向时回退旧均摊路径。 */
+    {
+        float pending = 1.5f, total = 0.0f, hi = -1e9f, lo = 1e9f;
+        uint16_t ms;
+        for (ms = 0; ms < 50; ++ms)
+        {
+            float s = pc_yaw_aim_step_omega(&pending, 50.0f, (float)ms,
+                                            30.0f, PC_AIM_TARGET_STEP_DEG);
+            total += s;
+            if (s > hi) hi = s;
+            if (s < lo) lo = s;
+        }
+        CHECK(control_abs(total - 1.5f) < 0.001f && control_abs(pending) < 0.001f);
+        CHECK(control_abs(hi - 0.03f) < 0.0005f && control_abs(lo - 0.03f) < 0.0005f);
+        pending = 12.5f;
+        CHECK(control_abs(pc_yaw_aim_step_omega(&pending, 50.0f, 0.0f,
+            500.0f, PC_AIM_TARGET_STEP_DEG) - PC_AIM_TARGET_STEP_DEG) < 0.00001f);
+        pending = 1.5f;
+        CHECK(control_abs(pc_yaw_aim_step_omega(&pending, 50.0f, 0.0f,
+            -30.0f, PC_AIM_TARGET_STEP_DEG) - 0.03f) < 0.0005f);
+        pending = 1.5f;
+        CHECK(control_abs(pc_yaw_aim_step_omega(&pending, 50.0f, 0.0f,
+            0.0f, PC_AIM_TARGET_STEP_DEG) - 0.03f) < 0.0005f);
+        CHECK(control_abs(pc_pitch_slew_step(20.0f) - 0.02f) < 0.00001f);
+        CHECK(control_abs(pc_pitch_slew_step(0.0f) - PC_AIM_TARGET_STEP_DEG) < 0.00001f);
+        CHECK(control_abs(pc_pitch_slew_step(500.0f) - PC_AIM_TARGET_STEP_DEG) < 0.00001f);
     }
 #if BOARD_ROLE == BOARD_UPPER
     test_heat_dynamic();
