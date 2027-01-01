@@ -16,9 +16,9 @@
 #define PC_HEAD0 0xAAu                 /* 帧头第 1 字节 */
 #define PC_HEAD1 0x55u                 /* 帧头第 2 字节 */
 #define PC_LEN_INVALID 0xFFu           /* request_length() 的"未知命令"返回值 */
-#define PC_MAX_DATA 12u                /* 接收方向最大 DATA 长度（CMD05 底盘速度） */
+#define PC_MAX_DATA 17u                /* 接收方向最大 DATA 长度（CMD01 云台角度+前馈角速度） */
 #define PC_FRAME_OVERHEAD 5u           /* 帧头2 + CMD1 + LEN1 + SUM1 */
-/* 收到的一整帧最长 PC_MAX_DATA+PC_FRAME_OVERHEAD = 17 字节。
+/* 收到的一整帧最长 PC_MAX_DATA+PC_FRAME_OVERHEAD = 22 字节。
  * 注意 CMD06 的 16 字节 DATA 只出现在应答方向，走 reply 队列，不经过本缓冲。 */
 #define PC_FRAME_CAPACITY (PC_MAX_DATA + PC_FRAME_OVERHEAD)
 #define PC_REPLY_MAX 37u               /* 最大应答帧：CMD10 的 32B DATA + 5B 开销 */
@@ -34,6 +34,7 @@
 
 /* 数值合法性边界：拒绝 NaN/Inf 与离谱值，避免异常指令直接驱动执行器。 */
 #define PC_AIM_LIMIT_DEG 180.0f        /* CMD01 yaw/pitch 绝对值上限 */
+#define PC_AIM_OMEGA_LIMIT_DPS 720.0f  /* CMD01 yaw_omega/pitch_omega 绝对值上限（度/秒） */
 /* PC_VEL_LIMIT_MPS and its 340-count channel codec are shared with LOWER. */
 #define PC_OMEGA_LIMIT_RPS 10.0f       /* CMD05 wz absolute limit, 0x322 legacy or 0x323 paired */
 #define PC_ATTITUDE_LIMIT_DEG 10000.0f /* 姿态可信范围，粗筛 IMU 异常 */
@@ -46,7 +47,11 @@
 #define PC_CHASSIS_STATE_UNKNOWN 0xFFu
 #define PC_VELOCITY_FEEDBACK_INVALID 0x40u
 
-typedef struct { float deltaYaw, deltaPitch; bool auto_fire_flag; } usb_t;
+typedef struct {
+    float deltaYaw, deltaPitch;          /* CMD01 角度增量（度） */
+    float yaw_omega, pitch_omega;        /* CMD01 角速度前馈（度/秒） */
+    bool auto_fire_flag;
+} usb_t;
 /* 仅保留给 Watch 观察的调试字段。 */
 typedef struct { uint8_t auto_fire_detect; } motion_t;
 typedef struct {
@@ -103,6 +108,11 @@ uint8_t pc_stop_active(void);
 uint8_t pc_fire_requested(void);
 /* Read freshness and consume a pending CMD01 increment under one lock. */
 uint8_t pc_take_aim_snapshot(float *yaw_deg, float *pitch_deg, uint8_t *fresh);
+/* 协议 v3：同时取回 CMD01 的 yaw_omega/pitch_omega（度/秒前馈）；无待执行增量或
+ * 超时时角度与角速度都输出 0。pc_take_aim_snapshot 等价于丢弃角速度的旧接口。 */
+uint8_t pc_take_aim_snapshot_ex(float *yaw_deg, float *pitch_deg,
+                                float *yaw_omega_dps, float *pitch_omega_dps,
+                                uint8_t *fresh);
 uint8_t pc_take_aim(float *yaw_deg, float *pitch_deg);
 void pc_clear_command(void);
 /* 解除 CMD04 急停锁存（等价于 PC 补发一条 0x04 data=0），并清掉已缓存的

@@ -73,6 +73,7 @@ static void clear_command_locked(void)
 {
     command_seen = aim_pending = 0;
     usb.deltaYaw = usb.deltaPitch = 0;
+    usb.yaw_omega = usb.pitch_omega = 0;
     usb.auto_fire_flag = false; motion.auto_fire_detect = 0;
 }
 void pc_clear_command(void)
@@ -119,6 +120,13 @@ uint8_t pc_take_aim(float *yaw_deg, float *pitch_deg)
 }
 uint8_t pc_take_aim_snapshot(float *yaw_deg, float *pitch_deg, uint8_t *fresh)
 {
+    float yaw_omega, pitch_omega;
+    return pc_take_aim_snapshot_ex(yaw_deg, pitch_deg, &yaw_omega, &pitch_omega, fresh);
+}
+uint8_t pc_take_aim_snapshot_ex(float *yaw_deg, float *pitch_deg,
+                                float *yaw_omega_dps, float *pitch_omega_dps,
+                                uint8_t *fresh)
+{
     uint8_t result;
     uint32_t mask = pc_lock();
     *fresh = !stop_latched && command_seen &&
@@ -126,7 +134,11 @@ uint8_t pc_take_aim_snapshot(float *yaw_deg, float *pitch_deg, uint8_t *fresh)
     result = aim_pending && *fresh;
     *yaw_deg = result ? usb.deltaYaw : 0;
     *pitch_deg = result ? usb.deltaPitch : 0;
-    aim_pending = 0; usb.deltaYaw = usb.deltaPitch = 0;
+    *yaw_omega_dps = result ? usb.yaw_omega : 0;
+    *pitch_omega_dps = result ? usb.pitch_omega : 0;
+    aim_pending = 0;
+    usb.deltaYaw = usb.deltaPitch = 0;
+    usb.yaw_omega = usb.pitch_omega = 0;
     pc_unlock(mask); return result;
 }
 void pc_set_referee_status(const pc_referee_status_t *status)
@@ -174,7 +186,7 @@ void pc_tx_pop(void)
 static uint8_t request_length(uint8_t cmd)
 {
     switch (cmd) {
-        case 1: return 9;
+        case 1: return 17;   /* 协议 v3：yaw/pitch/fire + yaw_omega/pitch_omega */
         case 2: case 3: case 6: return 0;
         case 4: return 1;
         case 5: return 12;
@@ -191,14 +203,22 @@ static uint8_t dispatch(void)
     uint8_t data[16]; uint32_t mask;
     switch (frame[2]) {
         case 1: {
+            /* 协议 v3 DATA（17 字节，小端）：
+             * [0..3] yaw 度 [4..7] pitch 度 [8] fire_status
+             * [9..12] yaw_omega 度/秒 [13..16] pitch_omega 度/秒。 */
             float yaw_deg = get_float(frame + 4), pitch_deg = get_float(frame + 8);
+            float yaw_omega = get_float(frame + 13), pitch_omega = get_float(frame + 17);
             if (!finite_float(yaw_deg) || !finite_float(pitch_deg) ||
+                !finite_float(yaw_omega) || !finite_float(pitch_omega) ||
                 yaw_deg < -PC_AIM_LIMIT_DEG || yaw_deg > PC_AIM_LIMIT_DEG ||
                 pitch_deg < -PC_AIM_LIMIT_DEG || pitch_deg > PC_AIM_LIMIT_DEG ||
+                yaw_omega < -PC_AIM_OMEGA_LIMIT_DPS || yaw_omega > PC_AIM_OMEGA_LIMIT_DPS ||
+                pitch_omega < -PC_AIM_OMEGA_LIMIT_DPS || pitch_omega > PC_AIM_OMEGA_LIMIT_DPS ||
                 frame[12] > 1) return 0;
             mask = pc_lock();
             if (!stop_latched) {
                 usb.deltaYaw = yaw_deg; usb.deltaPitch = pitch_deg;
+                usb.yaw_omega = yaw_omega; usb.pitch_omega = pitch_omega;
                 usb.auto_fire_flag = frame[12] != 0; motion.auto_fire_detect = frame[12];
                 command_tick = parser_tick; command_seen = aim_pending = 1;
             }
@@ -217,10 +237,12 @@ static uint8_t dispatch(void)
             data[4] = effective_fire && !stop_latched;
             pc_unlock(mask); reply(3, data, 5); break;
         case 4:
-            if (frame[4] > 1) return 0;
+            /* 协议 v3：回传 [uint8 result]，0x00=已执行，0x01=参数非法（状态不变）。 */
+            if (frame[4] > 1) { data[0] = 0x01; reply(4, data, 1); break; }
             mask = pc_lock(); stop_latched = frame[4]; clear_command_locked();
             board_cancel_pc_velocity();
-            effective_fire = 0; pc_unlock(mask); ++pc_diag.stop_commands; break;
+            effective_fire = 0; pc_unlock(mask); ++pc_diag.stop_commands;
+            data[0] = 0x00; reply(4, data, 1); break;
         case 5: {
             /* 0x320 平移与 0x323 自主样本原子关联，旧遥控授权路径仍用 0x322。
              * 返回值：0=已接受，1=超范围，3=保护拒绝或自主条件未满足；

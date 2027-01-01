@@ -157,6 +157,54 @@ static float pc_yaw_aim_step(float *pending, float period_ms, float age_ms, floa
     return step;
 }
 
+/* 协议 v3：CMD01 可带 yaw_omega/pitch_omega（度/秒前馈）。omega 非零且与待写增量
+ * 同号时按 omega 给出的角速度逐毫秒写入（上限仍为 120°/s），否则回退到按包间隔
+ * 均摊的旧路径（omega=0 时行为与旧固件完全一致）。 */
+static float pc_yaw_aim_step_omega(float *pending, float period_ms, float age_ms,
+                                   float omega_dps, float max_step)
+{
+    float step;
+    if (*pending == 0.0f)
+    {
+        return 0.0f;
+    }
+    if (omega_dps == 0.0f || ((omega_dps > 0.0f) != (*pending > 0.0f)))
+    {
+        return pc_yaw_aim_step(pending, period_ms, age_ms, max_step);
+    }
+    step = omega_dps * SAMPLE_PERIOD;
+    if (step > max_step)
+    {
+        step = max_step;
+    }
+    if (step < -max_step)
+    {
+        step = -max_step;
+    }
+    if (control_abs(step) > control_abs(*pending))
+    {
+        step = *pending;
+    }
+    *pending -= step;
+    return step;
+}
+
+/* pitch 前馈角速度对应的每毫秒写入步长（度/ms），上限沿用 120°/s。 */
+static float pc_pitch_slew_step(float omega_dps)
+{
+    float step;
+    if (omega_dps == 0.0f)
+    {
+        return PC_AIM_TARGET_STEP_DEG;
+    }
+    step = control_abs(omega_dps) * SAMPLE_PERIOD;
+    if (step > PC_AIM_TARGET_STEP_DEG)
+    {
+        step = PC_AIM_TARGET_STEP_DEG;
+    }
+    return step;
+}
+
 void GIMBAL_TASK(void const *pvParameters)
 {
     uint32_t xLastWakeTime = osKernelSysTick();
@@ -210,6 +258,8 @@ void GIMBAL_TASK(void const *pvParameters)
     float pc_yaw_period_ms = PC_AIM_PERIOD_DEFAULT_MS;
     uint32_t pc_yaw_last_ms = 0u;
     float pc_pitch_applied = 0.0f;
+    float pc_yaw_omega_dps = 0.0f;     /* CMD01 v3 角速度前馈（度/秒） */
+    float pc_pitch_omega_dps = 0.0f;
 
     uint8_t last_sw = key.sw;
 #if BOARD_ROLE == BOARD_UPPER
@@ -316,6 +366,7 @@ void GIMBAL_TASK(void const *pvParameters)
 			 * 遥控器与上位机 CMD01 两条。见 pc_aim_suppressed()。 */
 			{
                 float pc_aim_yaw, pc_aim_pitch;
+                float pc_aim_yaw_omega, pc_aim_pitch_omega;
                 uint8_t manual_pitch = rc_estop ? 0u : rc_control(&gimbal);
                 uint8_t allow_pitch = !manual_pitch && !calibrate.flag;
 #if BOARD_ROLE == BOARD_UPPER
@@ -326,13 +377,16 @@ void GIMBAL_TASK(void const *pvParameters)
                     pc_pitch_active = 0;
                     pc_yaw_pending = 0.0f;
                     pc_yaw_last_ms = 0u;
+                    pc_yaw_omega_dps = 0.0f;
+                    pc_pitch_omega_dps = 0.0f;
                     pc_clear_command();
                 }
                 else
                 {
                     /* ch2 only takes over pitch. Keep yaw arbitration unchanged. */
                     uint8_t fresh;
-                    uint8_t pending = pc_take_aim_snapshot(&pc_aim_yaw, &pc_aim_pitch, &fresh);
+                    uint8_t pending = pc_take_aim_snapshot_ex(&pc_aim_yaw, &pc_aim_pitch,
+                        &pc_aim_yaw_omega, &pc_aim_pitch_omega, &fresh);
                     if (!allow_pitch || !fresh) pc_pitch_active = 0;
                     if (pending)
                     {
@@ -346,6 +400,8 @@ void GIMBAL_TASK(void const *pvParameters)
                             }
                         }
                         pc_yaw_last_ms = now_ms;
+                        pc_yaw_omega_dps = pc_aim_yaw_omega;
+                        pc_pitch_omega_dps = pc_aim_pitch_omega;
                         pc_yaw_pending += pc_aim_yaw;
                         if (allow_pitch && pc_aim_pitch != 0.0f)
                         {
@@ -359,14 +415,15 @@ void GIMBAL_TASK(void const *pvParameters)
                             pc_pitch_active = 1;
                         }
                     }
-                    /* 把 CMD01 yaw 增量按估计包间隔均摊到每一毫秒写入（≤120°/s）。 */
-                    gimbal.target_yaw += pc_yaw_aim_step(&pc_yaw_pending, pc_yaw_period_ms,
+                    /* 把 CMD01 yaw 增量按包间隔均摊；带 omega 前馈时按其角速度写入。 */
+                    gimbal.target_yaw += pc_yaw_aim_step_omega(&pc_yaw_pending,
+                        pc_yaw_period_ms,
                         (float)(uint32_t)(HAL_GetTick() - pc_yaw_last_ms),
-                        PC_AIM_TARGET_STEP_DEG);
+                        pc_yaw_omega_dps, PC_AIM_TARGET_STEP_DEG);
                     if (pc_pitch_active)
                     {
                         pc_pitch_applied = control_slew(pc_pitch_ref, pc_pitch_applied,
-                                                        PC_AIM_TARGET_STEP_DEG);
+                                                        pc_pitch_slew_step(pc_pitch_omega_dps));
                         gimbal.target_pitch = pc_pitch_applied;
                     }
                 }
