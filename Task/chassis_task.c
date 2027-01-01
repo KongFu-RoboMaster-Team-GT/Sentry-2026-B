@@ -108,7 +108,13 @@ static void chassis_power_limit(void)
         ++lower_diag.power_limit_fallback_count;
     chassis_power_prev_default = use_default;
 
+#if CHASSIS_SPEED_UNLIMITED
+    /* 实测解除限速：功率缩放旁路，target 恒 1，四轮输出不再按 p_limit/p_est
+     * 缩小。p_est、p_limit 与下方诊断字段照常更新，Watch 仍可看到真实估计功耗。 */
+    target = 1.0f;
+#else
     target = (p_est > p_limit && p_est > 0.0f) ? p_limit / p_est : 1.0f;
+#endif
     chassis_power_scale += CHASSIS_POWER_FILTER_ALPHA * (target - chassis_power_scale);
     if (target < 1.0f) chassis_power_scale = target; /* 超限立即生效 */
     if (chassis_power_scale > 1.0f) chassis_power_scale = 1.0f;
@@ -149,6 +155,12 @@ static void rc_control(void);
 #define FOLLOW_DEAD_ZONE 2.0f
 
 #if BOARD_ROLE == BOARD_LOWER
+/* 松杆回中停机链：rc_control 摇杆回中 → 平移目标归零 → 本任务判定
+ * stop_requested → gimbal_coordinate_resolution 以 3 m/s² 斜坡把已应用速度归零
+ * → 闭环制动：四路速度环以零目标运行，直到四轮轴转速均低于
+ * CHASSIS_STOP_MOTOR_RPS 或达到 CHASSIS_BRAKE_TIMEOUT_MS（1000 ms）安全上限。
+ * 停稳后置 idle_latched 由 chassis_stop 零电流退出；到上限仍未停稳则记
+ * brake_timeout_count 并同样零电流退出（不提供静态驻车）。 */
 static uint8_t chassis_can_release(uint8_t stop_requested)
 {
     uint8_t i;
@@ -343,7 +355,9 @@ void CHASSIS_TASK(void const * argument)
                     /* 输入失效必须等同于停车：板间 CAN 一旦 bus-off / 断线，
                      * 下板既收不到新指令也收不到急停，key 里的通道值是最后一次
                      * 的注入值，只按"目标是否为零"判断会让底盘按旧指令一直跑
-                     * （2026-11-28 实测：CAN bus-off 后急停完全失效）。 */
+                     * （2026-11-28 实测：CAN bus-off 后急停完全失效）。
+                     * 摇杆回中（平移目标归零）同样在此判为 stop_requested，
+                     * 随后进入零目标闭环制动，直到四轮停稳或 1000 ms 超时。 */
                     uint8_t stop_requested = !board_motion_enabled() ||
                         (chassis_motion.gimbal_target_vx == 0.0f &&
                          chassis_motion.gimbal_target_vy == 0.0f &&
@@ -466,7 +480,10 @@ static void gimbal_coordinate_resolution(float theta, chassis_motion_value_t *ch
         gimbal_vy_applied = s * old_x + cos_theta * old_y;
         slew_in_body_frame = body;
     }
-    /* Releasing the translation stick should brake just as fast while
+    /* 摇杆回中后目标归零：手动平移以 3 m/s²（CHASSIS_RC_STOP_DECEL_MPS2）斜坡
+     * 归零，随后四路速度环以零目标闭环制动，直到四轮轴转速均低于
+     * CHASSIS_STOP_MOTOR_RPS 或 1000 ms 超时零电流退出。
+     * Releasing the translation stick should brake just as fast while
      * turning to follow. Keep the existing PC and spin translation ramps. */
     const float slew_mps2 = (key.pc_vel == 0u && vx == 0.0f && vy == 0.0f &&
                              (chassis_follow_enabled || chassis_motion->chassis_target_omega == 0.0f))

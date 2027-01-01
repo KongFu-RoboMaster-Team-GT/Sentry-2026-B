@@ -6,6 +6,8 @@
 
 **高速台架配置**  [使用条件与离线测试](docs/高速台架-v5.md) · [2、3 m/s 台架固件](firmware/bench/) · [两套 HEX 校验值](firmware/SHA256SUMS.txt)
 
+**底盘限速实测配置（当前默认 = 2 m/s 限速版）** `User/control_config.h` 默认 `CHASSIS_SPEED_UNLIMITED=1`、`CHASSIS_SPEED_LIMIT_MPS=2.0f`：手动满杆单轴目标 2.0 m/s、下板功率缩放旁路（否则 60 W 默认上限会把 2 m/s 压到约 1.7 m/s）；`CHASSIS_BRAKE_TIMEOUT_MS=1000u`（松杆回中闭环制动到停的安全上限）。改 `CHASSIS_SPEED_LIMIT_MPS` 可出 2.5/3/5 m/s 档，`CHASSIS_SPEED_UNLIMITED=0` 恢复原限速 783/660≈1.186 m/s + 60 W 功率缩放。固件：`firmware/speed2/`（默认 2 m/s 实测版，LOWER `4815816f…` 含 1000 ms 回中制动、UPPER `4c2039b7…` 含 yaw 平滑）、`firmware/speed2p5/`、`firmware/speed3/`、`firmware/unlimited/`（5 m/s 实验版）、`firmware/limited/`（原限速恢复版）、`firmware/limited-decel/`、`firmware/yaw-smooth/`。见[底盘解除限速实测](docs/底盘解除限速实测.md)、[回中自动减速](docs/回中自动减速-20270101.md)、[云台抖动修正](docs/云台抖动修正-20270101.md)。
+
 默认工程与 `firmware/UPPER.hex`、`firmware/LOWER.hex` 保留正式配置。台架配置要求上下板同时定义 `NAV_BENCH_3MPS=1`，需要下板 BMI088 实时反馈和合格的输入节拍。原桥端到端时延尚未核验，仅限隔离驱动台架。两种配置不可混刷。
 
 **交付版自主高速未就绪。** 上下板配套升级。CMD09=1 申请协商，CMD08=1 选择云台系。下板按 USB 收齐速度的时刻插值 yaw，只对新的非零平移目标做一次旋转，然后在底盘系按合加减速度 0.8 m/s² 缓变。CMD08=0 在自主通路直接使用底盘向量。未协商时禁止回退注入。
@@ -247,7 +249,7 @@ yaw 原代码在±180°跨界后先改写目标角，再硬钳回±180°，可�
 
 底盘保持原1ms本地反馈闭环和PID增益，以及1.5m/s²线速度、8rad/s²角速度的目标缓变。
 当前LOWER增加底盘专用抗积分饱和、单轮目标过零清旧积分、跟随进入死区/退出时清积分，修正持续误差后换向仍保留旧驱动力的问题。
-遥控轴在±20死区外连续映射，按实测±783作对称端点并限幅；满杆目标仍为783/660≈1.186m/s，前后/左右实际端点仍需实测核对。
+遥控轴在±20死区外连续映射，按实测±783作对称端点并限幅；原限速满杆目标为783/660≈1.186m/s，前后/左右实际端点仍需实测核对。当前默认 `CHASSIS_SPEED_UNLIMITED=1`、`CHASSIS_SPEED_LIMIT_MPS=2.0f`：满杆目标 2.0 m/s 并旁路下板功率缩放（见[底盘解除限速实测](docs/底盘解除限速实测.md)）；恢复原限速把 `CHASSIS_SPEED_UNLIMITED` 改为 0。
 正常回中先完成目标减速，再闭环制动；四轮电机轴速度均低于1rad/s，或目标归零后制动达到300ms，退出闭环并清积分。退出后保持零输出，只有新运动指令能恢复，防止轮速扰动反复重启制动；遥控/板间断流仍立即发零。
 单轮反馈未出现或超过原100ms超时，仅该轮发零并清积分，新反馈恢复后继续控制，不新增全车上线解锁条件。
 下板Watch观察`lower_diag.feedback_age_ms[5]`（前四轮及yaw，未收到为0xFFFFFFFF）、`stale_wheel_mask`（前四轮位图）、`wheel_saturation_count[4]`（输出达到上限的循环累计次数）和`braking`（正常停车闭环阶段）。

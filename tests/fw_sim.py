@@ -59,7 +59,7 @@ HEAD = b"\xAA\x55"
 WHEEL_TO_CORE = 0.22873      # m
 WHEEL_RADIUS = 0.075         # m
 GEAR_RATIO = 19.20320856
-CHASSIS_RC_MAX_SPEED = 783.0 / 660.0     # m/s，摇杆满量程对应的平移速度
+CHASSIS_RC_MAX_SPEED = 5.0               # m/s，摇杆满量程对应的平移速度（CHASSIS_SPEED_UNLIMITED=1）
 PC_VEL_LIMIT = 3.0           # CMD05 平面合速
 PC_NORM_SQ_TOL = 3 * 2.0**-20  # User/pc_velocity.h 在 9.0 处的 3 个 float32 ULP
 PC_OMEGA_LIMIT = 10.0        # CMD05 wz 上限
@@ -589,7 +589,7 @@ def _case_transfer(ck):
     ck.check(abs(fw.applied_xy[0] - 0.1365) < 1e-5, "第一帧后 91 个周期遵守平移斜坡")
     fw.rc_ch1 += 1
     fw.chassis_poll()
-    ck.check(not fw.pc_vel and 0 < fw.held_xy[0] < 0.002 and fw.held_wz == 0,
+    ck.check(not fw.pc_vel and 0 < fw.held_xy[0] < (1.0/763.0)*CHASSIS_RC_MAX_SPEED + 1e-6 and fw.held_wz == 0,
              "摇杆离开死区，旧 PC 角速度失效")
     fw.rc_ch1 = RC_CENTER + 783
     fw.chassis_poll()
